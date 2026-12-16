@@ -17,6 +17,7 @@ go run ./03-memlab/cmd/gcdemo                     # GC cost; try GOGC=400, GOMEM
 |------|---------|----------------|
 | 3a | `layout`, `escape` | struct padding, sizes of built-in types, false sharing, escape analysis, allocation tests, string building, slice aliasing/growth/retention |
 | 3b | `cmd/gcdemo`, `pool`, `weakcache` | how the GC works, `GOGC` and `GOMEMLIMIT` measured, `gctrace`, `runtime/metrics`, `sync.Pool` semantics, weak pointers, cleanups vs finalizers |
+| 3c | `arena` | pointer-free data and GC scan cost, a generational slab allocator, `mmap` off-heap memory, `unsafe.Slice`, `checkptr`, crash tests in a subprocess |
 
 ## Architecture: where a Go value lives
 
@@ -392,3 +393,136 @@ Rules, each learned from a test:
 6. Make the weak cache **build** missing values (`GetOrCreate(key,
    func() *V)`) without two goroutines building the same value at once.
    (Hint: `golang.org/x/sync/singleflight` or a per-key `sync.Once`.)
+
+---
+
+## Step 3c: managing memory yourself
+
+When the GC's cost matters (huge heaps, latency-sensitive services), Go
+programs use three techniques, all in package `arena`.
+
+### 1. Pointer-free data: the GC never looks inside
+
+```go
+type PtrNode struct { Left, Right *PtrNode; Key int64 }   // 24 B, 2 pointers to follow
+type IdxNode struct { Left, Right int32;    Key int64 }   // 16 B, no pointers
+type IdxTree struct { Nodes []IdxNode; Root int32 }       // all nodes in one slice
+```
+
+The allocator puts objects that contain no pointers into **noscan**
+spans. During marking, the GC marks the `[]IdxNode` itself as live and
+never reads its contents. A 4M-node tree (`BenchmarkGCWithLiveTree`,
+`BenchmarkBuild`):
+
+| | One full GC cycle with the tree alive | Build | Allocations | Bytes |
+|---|---|---|---|---|
+| Pointer tree | 11.1 ms | 73 ms | 4,194,304 | 96 MiB |
+| Index tree | **0.23 ms** (48x faster) | **20 ms** | 2 | 64 MiB |
+
+This is why high-performance Go code (caches like BigCache and
+FreeCache, VictoriaMetrics, game servers) stores data as **indexes into
+big slices** or as **byte slices** instead of pointer graphs. It's the
+same "arena + indexes" pattern Rust programmers use to sidestep the
+borrow checker for graphs. In Go the motivation is the GC rather than
+ownership, but the code looks the same.
+
+### 2. A slab with generational handles
+
+`Slab[T]` stores values in one slice, reuses freed slots, and hands out
+`Handle{index, gen}` instead of pointers. Each `Free` bumps the slot's
+generation, so a stale handle is **detected**:
+
+```go
+a := s.Alloc("a")
+s.Free(a)
+c := s.Alloc("c")    // same slot, gen 1
+s.Get(a)             // ("", false): use-after-free caught, not "c"
+```
+
+That's Rust's `slotmap` and game-engine entity systems. Two Go-specific
+details, each with a test:
+
+- **`Free` zeroes the slot.** Otherwise the slab keeps whatever the
+  freed value pointed to alive, a classic Go leak in hand-written pools.
+  `TestFreeReleasesReferencedMemory` watches a 1 MiB value through a
+  `weak.Pointer` (3b) and checks that the GC really frees it.
+- **`Get` returns a copy, not a `*T`.** A pointer into a slice silently
+  goes **stale** when `append` reallocates. `TestPointerIntoGrowingSliceGoesStale`:
+  `p := &s[0]; s = append(s, 2); *p = 42` writes the *old* array, which
+  the GC keeps alive for `p`, and the write is lost. In C++ that's a
+  dangling pointer (UB); in Rust it doesn't compile (`s.push` while `p`
+  borrows `s`); in Go it's memory-safe but wrong.
+
+### 3. Off-heap memory: `mmap` + `unsafe`
+
+```go
+mem, _ := syscall.Mmap(-1, 0, n*8, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE)
+words := unsafe.Slice((*uint64)(unsafe.Pointer(&mem[0])), n)   // reinterpret_cast
+...
+syscall.Munmap(mem)                                            // manual free
+```
+
+`TestOffHeapIsInvisibleToTheGCAndLazy` maps 256 MiB and checks two
+operating-system facts:
+
+```text
+after touching every page: RSS +256 MiB, Go heap +8 KiB
+```
+
+- **The Go heap doesn't see it.** The GC never scans it and `GOGC` doesn't
+  count it. Big caches and storage engines put data here so that GC cost
+  doesn't grow with data size.
+- **Linux allocates lazily.** Right after `mmap`, RSS hasn't grown. Each
+  page gets physical memory on its first write (a page fault).
+
+The cost is that **you are writing C again**:
+
+- **Use after free kills the process.** `TestUseAfterFreeCrashes` re-runs
+  its own test binary as a child (`exec.Command(os.Args[0], "-test.run=...")`,
+  the standard Go trick for testing crashes) which writes after
+  `Munmap`:
+
+  ```text
+  child: unexpected fault address 0x7955f0815000
+  ```
+
+  It's a fatal signal, not a panic, so `recover` can't catch it.
+- **Never store Go pointers off-heap.** The GC can't see them, so it frees
+  what they point to.
+- **`unsafe.Pointer` conversions have rules**, and `checkptr` (on
+  automatically with `-race`) enforces some of them at run time.
+  Experiment: claim a 10-element slice is a 100-element array:
+
+  ```go
+  small := make([]uint64, 10)
+  big := (*[100]uint64)(unsafe.Pointer(&small[0]))
+  ```
+
+  ```text
+  go test        → passes (silently wrong)
+  go test -race  → fatal error: checkptr: converted pointer straddles multiple allocations
+  ```
+
+  That's the closest Go gets to Miri (learning_rust step 7). Another reason
+  `make` always runs `-race`.
+
+### Where Go ends up between C++ and Rust
+
+| | C++ | Rust | Go |
+|---|---|---|---|
+| Arena + indexes | common for performance | common, to model graphs without fighting borrows | common, to cut GC scan cost |
+| Generational handles | entity systems, by hand | `slotmap`, `generational-arena` crates | by hand (`Slab[T]`, ~80 lines with generics) |
+| Raw memory | `mmap`, `new char[]`, placement new | `unsafe`, `std::alloc`, `memmap2` | `syscall.Mmap` + `unsafe.Slice`; `unsafe` package only |
+| Checking unsafe code | ASan, UBSan, Valgrind | **Miri** (learning_rust step 7) | `checkptr` (with `-race`); much less thorough than Miri |
+| Use-after-free | UB, maybe silent | impossible in safe code; UB in `unsafe` | impossible on the Go heap; SIGSEGV off-heap |
+
+### Exercises (3c)
+
+7. Store the index tree's nodes in an `OffHeap` instead of a slice. Does
+   the GC benchmark change? (It shouldn't much. Why not?)
+8. Add `Slab.All() iter.Seq2[Handle, T]` (Go 1.23 range-over-func) so
+   callers can write `for h, v := range s.All()`.
+9. Write a string interner that stores all strings in one big `[]byte`
+   and returns `uint32` offsets. Compare GC time against a
+   `map[string]string` with 10M entries. Then compare with the standard
+   `unique` package (`unique.Make`).
