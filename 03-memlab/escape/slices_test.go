@@ -57,18 +57,19 @@ func TestAppendGrowth(t *testing.T) {
 	}
 }
 
-// heapInUse returns live heap bytes after a full GC.
-func heapInUse() uint64 {
+// heapInUse returns live heap bytes after a full GC. Signed, so that a
+// difference of two readings can't wrap around.
+func heapInUse() int64 {
 	runtime.GC()
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	return m.HeapAlloc
+	return int64(m.HeapAlloc)
 }
 
 // Keeping a small sub-slice of a big buffer keeps the whole buffer alive:
 // the GC sees one pointer into the array and must keep all of it.
 func TestSubsliceRetainsTheWholeArray(t *testing.T) {
-	keep := func(clone bool) uint64 {
+	keep := func(clone bool) int64 {
 		before := heapInUse()
 		var headers [][]byte
 		for range 50 {

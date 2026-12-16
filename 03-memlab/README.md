@@ -10,11 +10,13 @@ and Rust (ownership).
 go test -v ./03-memlab/...                        # every claim below is a test
 go test -run '^$' -bench . -benchmem ./03-memlab/... # the numbers
 go build -gcflags=-m ./03-memlab/escape           # the compiler's escape decisions
+go run ./03-memlab/cmd/gcdemo                     # GC cost; try GOGC=400, GOMEMLIMIT=1GiB, GODEBUG=gctrace=1
 ```
 
 | Step | Package | What it covers |
 |------|---------|----------------|
 | 3a | `layout`, `escape` | struct padding, sizes of built-in types, false sharing, escape analysis, allocation tests, string building, slice aliasing/growth/retention |
+| 3b | `cmd/gcdemo`, `pool`, `weakcache` | how the GC works, `GOGC` and `GOMEMLIMIT` measured, `gctrace`, `runtime/metrics`, `sync.Pool` semantics, weak pointers, cleanups vs finalizers |
 
 ## Architecture: where a Go value lives
 
@@ -221,3 +223,172 @@ in the code.
    (`[8]atomic.Int64`). How bad does it get?
 3. Write a `func Fields(s string) []string` that allocates exactly once
    (count the fields first). Prove it with `AllocsPerRun`.
+
+---
+
+## Step 3b: the garbage collector, measured
+
+### How Go's GC works, in one paragraph
+
+Go uses a **concurrent, non-moving, tri-colour mark-and-sweep** collector.
+A cycle starts with a stop-the-world (STW) pause of microseconds, then
+**marks** reachable objects *while your goroutines keep running*: GC
+workers use 25% of the CPUs, and goroutines that allocate quickly are
+made to help ("mark assist"). A write barrier keeps the marking
+consistent while pointers change. Another microsecond pause ends the
+mark phase, and unmarked memory is swept lazily. There is **no
+compaction** (objects never move, so `unsafe.Pointer` values stay valid)
+and **no generations** (every cycle marks the whole live heap). That's the
+opposite trade-off from Java's and .NET's collectors: very short pauses
+and a simple runtime, paid for with more CPU per byte collected.
+
+A line of `GODEBUG=gctrace=1 bin/gcdemo`:
+
+```text
+gc 7 @0.307s 4%: 0.023+13+0.012 ms clock, ..., 693->724->322 MB, 814 MB goal, 16 P
+     │       │    │      │   │                    │    │    │      └ next cycle starts at this heap size
+     │       │    │      │   └ STW pause 2 (mark termination): 12 µs
+     │       │    │      └ concurrent mark: 13 ms (the program keeps running)
+     │       │    └ STW pause 1: 23 µs
+     │       └ 4% of CPU spent in GC since the start
+     └ 7th cycle             heap at start -> at end of mark -> live after mark
+```
+
+### When does a cycle start? `GOGC` and `GOMEMLIMIT`
+
+- **`GOGC=100`** (default): start the next cycle when the heap has grown
+  100% beyond the live heap of the last cycle. With 300 MB live, the
+  goal is ~600 MB. Lower means less memory and more GC CPU; higher means
+  the opposite. `GOGC=off` disables it.
+- **`GOMEMLIMIT=1GiB`** (Go 1.19): a soft limit on total memory. As the
+  heap approaches it, the GC runs more often, whatever `GOGC` says. With
+  `GOGC=off GOMEMLIMIT=X`, the GC runs **only** when needed to stay under X,
+  which is ideal for containers with a known memory limit.
+- Both can be set at run time: `debug.SetGCPercent`, `debug.SetMemoryLimit`.
+
+`gcdemo` keeps 256 MiB of live nodes (4M × 64 B, each with a pointer, held
+in a `[]*node`) and allocates 8 GiB of 4 KiB garbage on top. 16 cores:
+
+| Setting | GC cycles | CPU (user) | GC share of CPU | Peak RSS | Wall time |
+|---------|-----------|------------|-----------------|----------|-----------|
+| `GOGC=50` | 52 | 10.8 s | 82% | 545 MB | 1.48 s |
+| `GOGC=100` | 27 | 6.1 s | 75% | 714 MB | 1.08 s |
+| `GOGC=200` | 14 | 3.8 s | 63% | 1,011 MB | 1.06 s |
+| `GOGC=400` | 7 | **2.3 s** | 47% | 1,710 MB | 1.01 s |
+| `GOGC=off GOMEMLIMIT=1GiB` | 16 | 4.0 s | 64% | **918 MB** (under the limit) | 1.04 s |
+| `GOGC=100 GOMEMLIMIT=320MiB` | **260** | **48.3 s** | 88% | 320 MB | **5.36 s** |
+
+What this shows:
+
+1. **`GOGC` is a memory-for-CPU dial.** From 50 to 400, GC CPU drops 4.7x
+   and memory grows 3.1x.
+2. **Wall time barely changes.** The marking runs on otherwise idle cores.
+   On a busy server those cores aren't idle, and the CPU column is what
+   you pay for.
+3. **A memory limit just above the live heap is a death spiral.** 300 MB
+   are live, so with a 320 MiB limit the GC runs almost continuously: 260
+   cycles, 48 s of CPU, 5x slower. Go's GC CPU limiter stops it from
+   hanging completely, but the limit must leave headroom.
+4. **Measuring memory is subtle.** The first version of `gcdemo` reported
+   185 MB peak RSS for a 256 MiB heap. The nodes were all zero, fresh OS
+   memory is already zero, so the allocator never wrote to it, the pages
+   were never faulted in, and RSS didn't count them. Each node now gets a
+   non-zero byte.
+
+Also try `-shape list`: the same nodes as a linked list. It's slower and
+behaves differently, because one GC worker has to chase the pointers one
+by one. Step 3c is about that.
+
+### `sync.Pool`: a per-CPU cache that the GC empties
+
+`BenchmarkBuffers`, 64 KiB scratch buffers, 16 goroutines in parallel
+(`b.RunParallel`), with a custom metric (`b.ReportMetric`):
+
+| Approach | Per buffer | GC cycles per million buffers |
+|----------|-----------|-------------------------------|
+| `make` each time | 6,641 ns | 21,364 |
+| channel free list (`chan *[]byte`) | 57 ns | 0 |
+| `sync.Pool` | **1.6 ns** | 0 |
+
+- The channel pool is a single lock that every core fights over.
+  `sync.Pool` keeps a **private slot and a lock-free queue per P**
+  (logical CPU), so the common case touches no shared memory at all.
+- **Two surprises while writing the tests:**
+  1. The first `alloc` benchmark measured **0 allocations**. The compiler
+     inlined `Alloc`, saw that the 64 KiB buffer never escaped, and put it
+     on the stack (3a's escape analysis). `Alloc` is now `//go:noinline`,
+     modelling a buffer that really escapes.
+  2. `TestPoolIsClearedByTheGC` failed with "object lost after one GC".
+     `runtime.GC()` had resumed the goroutine on a different P, which
+     couldn't see the first P's private slot. The test now pins
+     `GOMAXPROCS(1)`.
+- **The GC empties the pool.** An object survives one GC in a "victim"
+  cache and is dropped at the second. That's the point: an idle service
+  gives the memory back. Don't use a pool for objects that must persist
+  (connections), and always reset pooled objects before reuse.
+- Under `-race`, `sync.Pool` **randomly drops a quarter of `Put`s**, to
+  break code that wrongly depends on getting its own object back. The
+  GC test has `//go:build !race` for that reason: a *build constraint*,
+  Go's equivalent of `#[cfg(...)]` / `#ifdef`.
+
+### Weak pointers and cleanups
+
+`weakcache.Cache[K, V]` maps keys to `weak.Pointer[V]` (Go 1.24). A weak
+pointer doesn't keep its target alive. `wp.Value()` returns the pointer if
+the object still exists, and `nil` after the GC has freed it.
+
+```go
+c.m[key] = weak.Make(v)
+runtime.AddCleanup(v, func(e entry[K, V]) {   // runs after v is freed
+    if c.m[e.key] == e.wp { delete(c.m, e.key) }
+}, entry[K, V]{key, wp})
+```
+
+The tests show both sides. 100 × 1 MiB values with no other references:
+the entries disappear and the heap doesn't grow
+(`TestUnreferencedValuesAreFreedAndForgotten`). The same in a normal map
+retains ≥ 90 MiB (`TestStrongMapKeepsEverything`).
+
+Rules, each learned from a test:
+
+- **The cleanup must not reference the object.** If it did, the object
+  would always be reachable and never freed. Experiment: add `_ = v` in
+  the closure. Recent Go catches it at run time:
+  `panic: runtime.AddCleanup: cleanup function closes over ptr, cleanup will never run`.
+- **Re-check before deleting.** The key may have been `Put` again with a
+  new value; weak pointers compare equal only if they come from the same
+  pointer (`TestReplacedKeyKeepsTheNewValue`).
+- **Cleanups run later, on another goroutine.** Tests have to call
+  `runtime.GC()` and poll (`eventually`). Nothing is deterministic, unlike
+  a C++ destructor or Rust's `Drop`.
+- **Prefer `AddCleanup` over `SetFinalizer`.** A finalizer receives the
+  object (and may resurrect it), so the runtime never runs finalizers on
+  objects in a **reference cycle**. `TestFinalizerCycleLeaksButCleanupDoesNot`
+  shows the finalizer on `a ↔ b` never runs, while the cleanup on `c ↔ d`
+  does.
+- **Unsigned subtraction wraps silently.** One test printed "heap grew by
+  17592186044415 MiB": the heap had *shrunk*, and `uint64` subtraction
+  wrapped around. Go never traps on integer overflow (like C++ unsigned
+  types; Rust panics in debug builds). Heap deltas are now `int64`.
+
+### C++ vs Rust vs Go
+
+| | C++ | Rust | Go |
+|---|---|---|---|
+| Freeing | `delete` / RAII destructors, deterministic | `Drop`, deterministic | GC: concurrent mark-sweep, non-moving, non-generational |
+| Pause times | none (but `free` costs, and fragmentation) | none | ~10–100 µs STW per cycle, plus concurrent CPU |
+| Tuning | allocator choice (jemalloc, mimalloc), arenas | same | `GOGC`, `GOMEMLIMIT` |
+| Object pools | hand-written, `std::pmr` | crates (`object-pool`), or reuse a `Vec` | `sync.Pool`: per-CPU, emptied by the GC |
+| Weak references | `std::weak_ptr` (with `shared_ptr`) | `Weak<T>` (with `Rc`/`Arc`) | `weak.Pointer[T]` on any heap object |
+| Run code at free | destructor | `Drop` | `runtime.AddCleanup` (asynchronous, not guaranteed at exit) |
+| Integer overflow | UB (signed), wraps (unsigned) | panics in debug, wraps in release | always wraps, silently |
+
+### Exercises (3b)
+
+4. Run `gcdemo -shape list` with each `GOGC` value. Why do GC cycles go
+   *down* and wall time go *up* compared with `-shape slice`?
+5. Find the `GOMEMLIMIT` for `gcdemo` where wall time doubles. How much
+   headroom above the live heap is that?
+6. Make the weak cache **build** missing values (`GetOrCreate(key,
+   func() *V)`) without two goroutines building the same value at once.
+   (Hint: `golang.org/x/sync/singleflight` or a per-key `sync.Once`.)
