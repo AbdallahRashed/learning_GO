@@ -1,16 +1,21 @@
 package dupfind
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 )
 
 // file is shorthand for an in-memory file with the given contents.
-func file(s string) *fstest.MapFile { return &fstest.MapFile{Data: []byte(s)} }
+func content(s string) *fstest.MapFile { return &fstest.MapFile{Data: []byte(s)} }
 
 func TestFind(t *testing.T) {
 	// Table-driven tests: Go's standard style. Each case is a row; the
@@ -24,34 +29,34 @@ func TestFind(t *testing.T) {
 	}{
 		{
 			name:    "no duplicates",
-			fsys:    fstest.MapFS{"a": file("one"), "b": file("two!")},
+			fsys:    fstest.MapFS{"a": content("one"), "b": content("two!")},
 			want:    nil,
 			scanned: 2,
 		},
 		{
 			name: "same size, different contents",
-			fsys: fstest.MapFS{"a": file("abc"), "b": file("xyz")},
+			fsys: fstest.MapFS{"a": content("abc"), "b": content("xyz")},
 			want: nil, scanned: 2,
 		},
 		{
 			name: "nested duplicates, sorted by wasted space",
 			fsys: fstest.MapFS{
-				"x/small1": file("hi"), "y/small2": file("hi"),
-				"big1": file("hello world"), "z/big2": file("hello world"), "z/q/big3": file("hello world"),
-				"unique": file("only me"),
+				"x/small1": content("hi"), "y/small2": content("hi"),
+				"big1": content("hello world"), "z/big2": content("hello world"), "z/q/big3": content("hello world"),
+				"unique": content("only me"),
 			},
 			want:    [][]string{{"big1", "z/big2", "z/q/big3"}, {"x/small1", "y/small2"}},
 			scanned: 6,
 		},
 		{
 			name:    "empty files are never duplicates",
-			fsys:    fstest.MapFS{"e1": file(""), "e2": file("")},
+			fsys:    fstest.MapFS{"e1": content(""), "e2": content("")},
 			want:    nil,
 			scanned: 2,
 		},
 		{
 			name:    "MinSize filters small files",
-			fsys:    fstest.MapFS{"a": file("hi"), "b": file("hi"), "c": file("long one"), "d": file("long one")},
+			fsys:    fstest.MapFS{"a": content("hi"), "b": content("hi"), "c": content("long one"), "d": content("long one")},
 			opts:    Options{MinSize: 3},
 			want:    [][]string{{"c", "d"}},
 			scanned: 4,
@@ -95,7 +100,7 @@ func equalGroups(a, b [][]string) bool {
 }
 
 func TestGroupFields(t *testing.T) {
-	res, err := Find(fstest.MapFS{"a": file("abc"), "b": file("abc")}, Options{})
+	res, err := Find(fstest.MapFS{"a": content("abc"), "b": content("abc")}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +133,7 @@ func (f failingFS) Open(name string) (fs.File, error) {
 
 func TestUnreadableFileIsReportedAndSkipped(t *testing.T) {
 	fsys := failingFS{
-		FS:   fstest.MapFS{"a": file("same"), "b": file("same"), "c": file("same")},
+		FS:   fstest.MapFS{"a": content("same"), "b": content("same"), "c": content("same")},
 		fail: "b",
 	}
 	res, err := Find(fsys, Options{})
@@ -189,5 +194,114 @@ func TestRealDirectory(t *testing.T) {
 		if len(res.Errors) != 1 || !errors.Is(res.Errors[0], fs.ErrPermission) {
 			t.Errorf("errors = %v, want one permission error for locked/", res.Errors)
 		}
+	}
+}
+
+// countingFS records how many bytes are read through it.
+type countingFS struct {
+	fs.FS
+	read *atomic.Int64 // shared by all workers: must be atomic
+}
+
+func (c countingFS) Open(name string) (fs.File, error) {
+	f, err := c.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	// Don't wrap directories: countingFile embeds the fs.File *interface*,
+	// which promotes only Read/Stat/Close. A directory's ReadDir method
+	// would be hidden, and fs.WalkDir would fail with "readdir .: not
+	// implemented" (the "optional interface" trap, see README).
+	if info, err := f.Stat(); err == nil && info.IsDir() {
+		return f, nil
+	}
+	return countingFile{f, c.read}, nil
+}
+
+type countingFile struct {
+	fs.File
+	read *atomic.Int64
+}
+
+func (c countingFile) Read(p []byte) (int, error) {
+	n, err := c.File.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+func TestFilesThatDifferEarlyAreNeverReadInFull(t *testing.T) {
+	const size = 1 << 20
+	a := bytes.Repeat([]byte{'x'}, size)
+	b := bytes.Clone(a)
+	b[0] = 'y' // differs in the first byte
+	c := bytes.Clone(a)
+	c[size-1] = 'z' // differs only in the last byte
+	read := new(atomic.Int64)
+	fsys := countingFS{FS: fstest.MapFS{
+		"a": {Data: a}, "b": {Data: b}, "c": {Data: c}, "a-copy": {Data: bytes.Clone(a)},
+	}, read: read}
+
+	res, err := Find(fsys, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Groups) != 1 || !equalGroups([][]string{res.Groups[0].Paths}, [][]string{{"a", "a-copy"}}) {
+		t.Fatalf("groups = %+v, errors = %v", res.Groups, res.Errors)
+	}
+	// 4 prefixes; then a, a-copy and c share a prefix and are read fully.
+	// b never is.
+	want := int64(4*PrefixSize + 3*size)
+	if res.BytesHashed != want || read.Load() != want {
+		t.Errorf("BytesHashed = %d, read = %d, want %d", res.BytesHashed, read.Load(), want)
+	}
+}
+
+// Same input, any number of workers: same output.
+func TestResultsDoNotDependOnWorkers(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2)) // seeded: the same tree every run
+	fsys := fstest.MapFS{}
+	for i := range 300 {
+		size := rng.IntN(3) * 3000 // 0, 3000 or 6000 bytes: lots of size collisions
+		data := make([]byte, size)
+		for j := range data {
+			data[j] = byte(rng.IntN(2)) // tiny alphabet: some real duplicates
+		}
+		if size > 0 && rng.IntN(4) == 0 {
+			data = bytes.Repeat([]byte{'d'}, size) // guaranteed duplicates
+		}
+		fsys[fmt.Sprintf("dir%d/f%03d", i%7, i)] = &fstest.MapFile{Data: data}
+	}
+
+	want, err := Find(fsys, Options{Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(want.Groups) == 0 {
+		t.Fatal("test tree has no duplicates")
+	}
+	for _, workers := range []int{2, 7, 64} {
+		got, err := Find(fsys, Options{Workers: workers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("workers=%d: result differs from workers=1", workers)
+		}
+	}
+}
+
+func TestMapParallelKeepsOrder(t *testing.T) {
+	in := make([]int, 1000)
+	for i := range in {
+		in[i] = i
+	}
+	out := mapParallel(in, 8, func(x int) int { return x * x })
+	for i, v := range out {
+		if v != i*i {
+			t.Fatalf("out[%d] = %d", i, v)
+		}
+	}
+	if got := mapParallel([]int{}, 8, func(x int) int { return x }); len(got) != 0 {
+		t.Errorf("empty input gave %v", got)
 	}
 }

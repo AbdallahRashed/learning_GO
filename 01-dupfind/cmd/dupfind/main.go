@@ -1,6 +1,6 @@
 // Command dupfind lists files with identical contents.
 //
-//	dupfind [-min-size BYTES] [-json] [DIR]
+//	dupfind [-min-size BYTES] [-json] [-workers N] [DIR]
 //
 // Exit status: 0 on success, 1 if some files couldn't be read (results
 // are still printed), 2 on bad usage.
@@ -28,6 +28,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fl.SetOutput(stderr)
 	minSize := fl.Int64("min-size", 1, "ignore files smaller than `BYTES`")
 	asJSON := fl.Bool("json", false, "print groups as JSON")
+	workers := fl.Int("workers", 0, "hashing goroutines (0 = one per CPU)")
 	fl.Usage = func() {
 		fmt.Fprintln(stderr, "usage: dupfind [flags] [DIR]")
 		fl.PrintDefaults()
@@ -48,7 +49,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	res, err := dupfind.Find(os.DirFS(root), dupfind.Options{MinSize: *minSize})
+	res, err := dupfind.Find(os.DirFS(root), dupfind.Options{MinSize: *minSize, Workers: *workers})
 	if err != nil {
 		fmt.Fprintln(stderr, "dupfind:", err)
 		return 1

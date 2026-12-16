@@ -25,23 +25,36 @@ deleting one frees nothing. Fixing that is exercise 2.)
 | Step | Commit | What it adds |
 |------|--------|--------------|
 | 1a | sequential | packages, `io/fs`, error values, maps/slices, table tests, testable `main` |
+| 1b | pipeline | goroutines, channels, ownership by goroutine, worker pool with generics, `sync.WaitGroup`, the race detector, benchmarks |
 
 ## Architecture
 
 ```text
- cmd/dupfind/main.go        flags, output, exit codes (thin; run() is testable)
+ cmd/dupfind/main.go     flags, output, exit codes (thin; run() is testable)
         │
         ▼
  dupfind.Find(fsys fs.FS, Options) (*Result, error)
         │
-        ├─ stage 1: fs.WalkDir ──► map[size][]path          (no file is opened)
-        ├─ stage 2: for sizes with ≥ 2 files: SHA-256 each file ──► map[hash][]path
-        └─ groups with ≥ 2 paths, sorted by wasted bytes
+        │  walker goroutine                     Find's goroutine (sole owner of the maps)
+        │  fs.WalkDir ──► chan walkItem (64) ──► map[size][]file
+        │                                             │ sizes with ≥ 2 files
+        │                                             ▼
+        │                            mapParallel(workers): SHA-256 of the first 4 KiB
+        │                                             │ regroup by (size, prefix hash)
+        │                                             ▼
+        │                            mapParallel(workers): SHA-256 of the whole file
+        │                                             │ (skipped when size ≤ 4 KiB)
+        └──────────────────────────────────────────── ▼ regroup, sort by wasted bytes
 ```
 
-Grouping by size first is the main optimisation. A file whose size is
-unique can't have a duplicate, so it's never read. In the run above, 1.4
-GiB of 3.6 GiB was hashed.
+Each stage is cheaper than the next and removes candidates before it:
+
+1. **Size.** A file whose size is unique can't have a duplicate, so it's
+   never opened.
+2. **The first 4 KiB.** Same-size files that differ early (most of them)
+   are never read in full.
+3. **The whole file.** Only real duplicates, plus rare late-differing
+   files, get here.
 
 ---
 
@@ -171,3 +184,178 @@ Almost all of it is CPU time in SHA-256, on **one** of 16 cores.
    on `os.DirFS` and not on `fstest.MapFS`?
 3. Move the `defer f.Close()` into the loop body of a function that opens
    1,000 files, and watch `ulimit -n` get hit. Fix it with a helper function.
+
+---
+
+## Step 1b: a concurrent pipeline
+
+### Goroutines and channels
+
+```go
+items := make(chan walkItem, 64)
+go func() {
+    defer close(items)                      // the sender closes the channel
+    fs.WalkDir(fsys, ".", func(...) error {
+        items <- walkItem{file: file{path, size}}
+        ...
+    })
+}()
+for it := range items {                     // ends when items is closed and empty
+    bySize[it.size] = append(bySize[it.size], it.file)
+}
+```
+
+- `go f()` starts a **goroutine**: a function running concurrently, on a
+  small growable stack (starting at a few KB), scheduled by the Go runtime
+  onto OS threads. Starting one costs about a microsecond. You can have a
+  million.
+- `chan T` is a typed, synchronised queue. `make(chan T)` is
+  **unbuffered** (a send waits for a receiver: a hand-off). `make(chan T,
+  64)` lets the walker run up to 64 entries ahead.
+- **Who closes?** The *sender*, once it's done. Receivers see `range` end.
+  Closing twice, or sending on a closed channel, panics. Receiving from
+  a closed channel returns the zero value immediately.
+- **Ownership by goroutine.** Only `Find`'s goroutine touches `bySize` and
+  `res`. The walker never shares memory with it; it *sends* values. That's
+  the Go proverb *"Don't communicate by sharing memory; share memory by
+  communicating."* It's the same idea as moving values through a Rust
+  `mpsc` channel, but Go doesn't enforce it: nothing stops the walker from
+  writing to `bySize` too. Discipline (and `-race`) does.
+
+### A generic worker pool
+
+```go
+func mapParallel[T, R any](items []T, workers int, fn func(T) R) []R {
+    results := make([]R, len(items))
+    jobs := make(chan int)
+    var wg sync.WaitGroup
+    for range min(workers, len(items)) {
+        wg.Go(func() {
+            for i := range jobs {
+                results[i] = fn(items[i])
+            }
+        })
+    }
+    for i := range items { jobs <- i }
+    close(jobs)
+    wg.Wait()
+    return results
+}
+```
+
+- **Generics:** `[T, R any]` are type parameters with the constraint
+  `any`. The compiler instantiates the function per *GC shape* (all
+  pointer types share one instance, the race report below shows
+  `mapParallel[go.shape.int,go.shape.int]`). It's not one copy per type as
+  with C++ templates and Rust monomorphisation.
+- `sync.WaitGroup` counts running goroutines. `wg.Go(f)` (Go 1.25) is
+  `wg.Add(1); go func() { defer wg.Done(); f() }()`. `wg.Wait()` blocks
+  until the count is zero. It's like joining a set of `std::thread`s.
+- `for range n` (Go 1.22) loops n times. `for i := range jobs` receives
+  until the channel is closed.
+- **Why no mutex?** Each index goes through the channel exactly once, so
+  each `results[i]` is written by exactly one goroutine. Different slice
+  elements are different memory locations, so there is no conflict.
+  `wg.Wait()` creates the *happens-before* edge that makes the writes
+  visible to the caller.
+- **Results keep input order**, so output is deterministic for any
+  number of workers. `TestResultsDoNotDependOnWorkers` checks this with
+  `reflect.DeepEqual` on 300 random files.
+
+### Experiment: the race detector
+
+Replace `results[i] = fn(...)` with
+`results = append(results, fn(items[i]))`, a natural thing to write:
+
+```text
+$ go test -race -run MapParallel ./01-dupfind
+WARNING: DATA RACE
+Read at 0x00c0000161c8 by goroutine 10:
+  ...dupfind.mapParallel[go.shape.int,go.shape.int].func1()
+      01-dupfind/parallel.go:24
+Previous write at 0x00c0000161c8 by goroutine 13:
+  ...dupfind.mapParallel[go.shape.int,go.shape.int].func1()
+      01-dupfind/parallel.go:24
+```
+
+Without `-race` **it compiles, runs, and usually doesn't crash**. A small
+loop calling it 200 times found that **138 of 200 runs silently lost
+results**: two goroutines read the same slice length, and both wrote their
+element at that index.
+
+| | What happens with this bug |
+|---|---|
+| C++ | Compiles. Undefined behaviour: lost results, torn `size`, heap corruption |
+| Rust | **Doesn't compile**: the closure needs `&mut results` from several threads (E0499; a `Mutex` is required) |
+| Go | Compiles. Lost results; a torn slice header can even mean out-of-bounds writes. `-race` reports it **if a test exercises it** |
+
+This is the biggest practical difference between Go and Rust concurrency.
+Go makes concurrency **easy to write**; Rust makes it **hard to get
+wrong**. In Go, **always run tests with `-race`** (`make` does).
+
+### Gotcha found while writing the tests: optional interfaces
+
+`countingFS` wraps files to count bytes read:
+
+```go
+type countingFile struct {
+    fs.File            // embeds the *interface* fs.File: Stat, Read, Close
+    read *atomic.Int64
+}
+```
+
+The first version wrapped directories too, and `Find` found nothing:
+`errors = [readdir .: not implemented]`. A directory's file also has
+`ReadDir`, but embedding the interface `fs.File` **only promotes the three
+methods in `fs.File`**, so `ReadDir` was hidden. `fs.WalkDir` checks
+`f.(fs.ReadDirFile)` at run time, and that type assertion failed. Go
+uses these "optional interfaces" a lot (`io.WriterTo`, `io.ReaderFrom`,
+`http.Flusher`), and every wrapper type can hide them silently. In C++ or
+Rust the missing method would be a compile error.
+
+### Measurements
+
+Benchmark (`go test -run '^$' -bench Find -benchmem ./01-dupfind`): 200
+files × 512 KiB, all fully hashed, i7-11850H (8 cores / 16 threads):
+
+| Workers | Time | Throughput |
+|---------|------|------------|
+| 1 | 73.6 ms | 1.4 GB/s |
+| 2 | 38.0 ms | 2.8 GB/s |
+| 4 | 21.5 ms | 4.9 GB/s |
+| 8 | 14.8 ms | 7.1 GB/s |
+| 16 | 12.0 ms | 8.8 GB/s |
+
+Near-linear up to the 8 physical cores; hyper-threads add a little more.
+Benchmarks are just functions (`func BenchmarkFind(b *testing.B)`, with
+`for b.Loop()` since Go 1.24); `b.SetBytes` makes `go test` print MB/s,
+and `-benchmem` adds allocations (7.8 MB/op here, mostly `io.Copy`'s
+32 KiB buffer per file, see 1c).
+
+The real tree (`learning_rust/target`, warm cache):
+
+| Version | Time | Bytes hashed |
+|---------|------|--------------|
+| 1a sequential | 1.11 s | 1.4 GiB |
+| 1b, 1 worker | 1.01 s | 1.0 GiB (the prefix stage skipped 0.4 GiB) |
+| 1b, 16 workers | **0.25 s** | 1.0 GiB |
+
+### C++ vs Rust vs Go
+
+| | C++ | Rust | Go |
+|---|---|---|---|
+| Start a concurrent task | `std::thread` / `std::jthread` (OS thread) | `std::thread::spawn` / `rayon` | `go f()` (goroutine, ~1 µs) |
+| Wait for a set | `join()` each | `join()`, `thread::scope` | `sync.WaitGroup` |
+| Queue between threads | write one (mutex + condvar), or a library | `std::sync::mpsc`, crossbeam | built in: `chan T`, `select` |
+| Parallel map | `std::transform(std::execution::par, ...)` | `rayon`: `.par_iter().map()` | write it (15 lines, above) |
+| Sharing mistakes | UB | compile errors (`Send`/`Sync`, borrows) | run-time race detector |
+| Generics | templates, one copy per type | monomorphised, one copy per type | GC-shape stenciling + dictionaries |
+
+### Exercises (1b)
+
+4. Make the walker itself parallel: one goroutine per top-level directory.
+   How do you know when to close `items`? (Hint: a second `WaitGroup`.)
+5. Replace `mapParallel` with a pool that *streams*: results come out on a
+   channel as soon as they're ready, out of order. What does the caller
+   need to restore order?
+6. Run `go test -race` on exercise 5 before trusting it.
