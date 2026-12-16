@@ -12,6 +12,10 @@ go run ./05-kvstore/cmd/kv set greeting hello
 go run ./05-kvstore/cmd/kv get greeting           # hello
 go run ./05-kvstore/cmd/kv stats                  # {"keys": 1, "log_bytes": 50, "stale_bytes": 25, ...}
 go run ./05-kvstore/cmd/kv compact
+go run ./05-kvstore/cmd/kvserver -addr 127.0.0.1:4000 &
+curl -X PUT --data-binary hello 127.0.0.1:4000/keys/greeting
+curl 127.0.0.1:4000/keys/greeting
+GOMAXPROCS=1 go run ./05-kvstore/cmd/kvlatency    # the spawn_blocking experiment, in Go
 ```
 
 Those numbers (50 and 25) are identical to the Rust `kvs` demo for the
@@ -21,6 +25,7 @@ same commands: same format, same bytes.
 |------|--------|--------------|------------------|
 | 5a | format, engine, recovery | `encoding/binary`, `hash/crc32`, `io.ReadFull`, `ReadAt`, sentinel and wrapped errors, torn-tail repair, crash at every byte, **native fuzzing** | 8a + 8b |
 | 5b | segments, compaction, concurrency | `sync.RWMutex` + writer `Mutex`, lock order, crash-safe compaction, `errors.Join`, `maps`/`slices`, `b.RunParallel` + `-cpu`, **reading and writing Rust's files** | 8c |
+| 5c | HTTP API | `net/http` routing with wildcards, `MaxBytesReader`, status mapping, server timeouts, the `Shutdown` gotcha, **why Go needs no `spawn_blocking`** (measured) | 8d |
 
 ## Architecture
 
@@ -293,3 +298,114 @@ wouldn't be: padding and endianness would leak into the file.
 6. Make `Get` release the lock before reading, safely: give each segment
    a reference count (`atomic.Int32`) and close it when it drops to zero.
    That's `Arc<File>`, written by hand.
+
+---
+
+## Step 5c: the HTTP API, and the experiment that motivated this project
+
+### The API
+
+```text
+GET    /keys/{key...}   200 + value | 404          PUT  /keys/{key...}  body = value → 204
+DELETE /keys/{key...}   204 | 404                  GET  /stats → JSON   POST /compact → 204
+```
+
+- **Go 1.22 patterns:** `mux.HandleFunc("GET /keys/{key...}", ...)` and
+  `r.PathValue("key")`. `{key...}` matches the rest of the path, so keys
+  may contain slashes. A `POST` to a key path gets **405** automatically.
+- **Untrusted sizes:** `http.MaxBytesReader(w, r.Body, MaxValueLen)` stops
+  reading past the limit whatever `Content-Length` claims (the same rule
+  as "check lengths before allocating" on disk). Store errors map to
+  status codes in one place (`ErrNotFound` → 404, too large → 413, closed
+  → 503).
+- **Server timeouts** (`ReadHeaderTimeout`, `ReadTimeout`,
+  `IdleTimeout`): without them, a client that sends half a request holds a
+  goroutine and a socket forever (slowloris). `http.ListenAndServe` with
+  no `Server` struct has **no timeouts at all**.
+- **The `Shutdown` gotcha, caught while writing `kvserver`:**
+  `srv.Serve` returns `ErrServerClosed` the moment `Shutdown` *starts*,
+  while handlers may still be running. My first version closed the store
+  right after `Serve` returned, which would have failed every in-flight
+  request with 503. `main` now waits for `Shutdown` itself to return
+  (`<-shutdownDone`) before closing the store. The `net/http` docs warn
+  about exactly this.
+- Tests use `httptest.NewServer` (a real server on a random port):
+  binary values, keys with slashes and spaces, 404/405/413, compaction,
+  stats, 16 concurrent clients.
+
+```text
+$ curl -X PUT --data-binary "hello from curl" 127.0.0.1:4555/keys/greeting     → 204
+$ curl 127.0.0.1:4555/keys/greeting                                            → hello from curl
+$ kill -INT <kvserver>                                                         → "shut down cleanly"
+$ kvs --dir <same dir> get greeting          # the Rust binary
+hello from curl
+```
+
+### No `spawn_blocking`: measured
+
+The handlers call `s.Set` directly, even with `Options{Sync: true}`,
+where each `Set` blocks for a ~500 µs `fsync`. In Rust's `kvs` (8d)
+that was the classic async bug, and the fix was `spawn_blocking`.
+`cmd/kvlatency` repeats that experiment: 4 clients sending fsynced PUTs
+as fast as they can, and a 5th timing GETs of a **missing** key, which
+touch no disk.
+
+| | GET p50 | GET p99 | OS threads |
+|---|---|---|---|
+| Rust/tokio, single-threaded runtime, engine called directly | **5.9 ms** | 17.2 ms | |
+| Rust/tokio, single-threaded runtime, `spawn_blocking` | 26 µs | 51 µs | |
+| **Go, `GOMAXPROCS=1`**, engine called directly | **37 µs** | 255 µs | 4 |
+| Go, `GOMAXPROCS=16`, engine called directly | 49 µs | 115 µs | 13 |
+
+Go with **one** P (scheduler slot, the equivalent of tokio's
+`current_thread` runtime) and no special code lands next to Rust's
+*fixed* version, not its broken one. Here's why:
+
+```text
+goroutine A: Set → write → fsync ──── entersyscall ───────────── exitsyscall
+                                      │ sysmon notices A's P has been in a
+                                      │ syscall > 20 µs and hands the P to
+                                      ▼ another OS thread (M)
+goroutine B: GET /keys/missing ─────► runs on the P meanwhile → 37 µs
+```
+
+A goroutine in a blocking system call keeps its **OS thread** but gives up
+its **P**. The runtime's monitor thread (`sysmon`) takes the P back and runs
+other goroutines on another thread. That's why the process has 4 OS threads
+with `GOMAXPROCS=1`. Network I/O never blocks a thread at all (the netpoller,
+project 2). The p99 is higher than Rust's `spawn_blocking` version: a
+goroutine waits until sysmon notices (tens of µs) before its P is handed
+off, whereas `spawn_blocking` moves the work away up front.
+
+| | Rust (tokio) | Go |
+|---|---|---|
+| Blocking call in a request handler | stalls every task on that worker thread | stalls only that goroutine |
+| What you must remember | `spawn_blocking` (or `tokio::fs`, `block_in_place`) | nothing (for syscalls) |
+| What it costs | an explicit thread handoff per call | an OS thread per blocked goroutine; a cgo call or `LockOSThread` behaves like a blocked syscall too |
+| Function colouring | `async fn` vs `fn` | none |
+
+This is the trade-off the whole repo has been circling. Go's runtime
+makes blocking cheap and invisible. Rust makes it explicit and
+zero-overhead, and the compiler won't tell you when you've got it wrong.
+
+The PUT rate also tells a story: ~1,900 fsynced PUTs/s, because the
+writer lock serialises them and each `fsync` takes ~500 µs. Group commit
+(exercise 2) is the fix every database uses.
+
+### C++ vs Rust vs Go
+
+| | C++ | Rust | Go |
+|---|---|---|---|
+| HTTP server | a library (Boost.Beast, Drogon) | a crate (axum/hyper) on tokio | `net/http`, in the standard library, production-grade |
+| Request concurrency | thread pool or event loop, your choice | async tasks; blocking needs `spawn_blocking` | a goroutine per request; blocking is fine |
+| Body size limits | by hand | `DefaultBodyLimit` (axum) | `http.MaxBytesReader` |
+| Graceful shutdown | by hand | `with_graceful_shutdown` (axum) | `Server.Shutdown(ctx)`, but wait for it to return |
+
+### Exercises (5c)
+
+7. **Group commit.** Let concurrent `Set`s share one `fsync`: queue them
+   on a channel, have one goroutine write the batch and fsync once, then
+   answer every caller. Rerun `kvlatency`. How many fsynced PUTs/s now?
+8. Add `ETag`s (the value's CRC) and support `If-None-Match` → 304.
+9. Put `02-tcpproxy` in front of two `kvserver`s on different
+   directories. Why is that *not* a replicated database?

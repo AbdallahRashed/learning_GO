@@ -1,7 +1,7 @@
 # Learning plan: Go for systems programming
 
 A path through this repository for a C++ developer who already knows some
-Rust. It takes about **6–7 weeks at 8–10 hours a week**. The order is the
+Rust. It takes about **8 weeks at 8–10 hours a week**. The order is the
 commit order, because each project builds on the previous one.
 
 ## How to study one step
@@ -134,26 +134,38 @@ handlers, and why must it `Wait4(-1)`? Why was the shell PID 9 and not 2?
 
 ---
 
-## After the repo: the capstone
+## Week 8: storage, with `05-kvstore` (the capstone)
 
-Build a **log-structured key-value store** in Go, the same design as
-`kvs` in learning_rust (step 8). Then compare the two implementations:
+The same database as learning_rust's `kvs`, **byte-for-byte the same file
+format**, so the comparison with Rust is exact. Keep the Rust `kvs` docs
+(08a–08d) open next to this project's README.
 
-1. Binary records with `encoding/binary` and `hash/crc32`; torn-tail
-   recovery; a crash-at-every-byte test. Add **native fuzzing**
-   (`func FuzzDecode(f *testing.F)`, `go test -fuzz`), Go's built-in
-   counterpart of proptest.
-2. `sync.RWMutex` + `(*os.File).ReadAt` (pread) for concurrent reads,
-   segments and compaction. Benchmark with `b.RunParallel` and compare the
-   read-lock scaling with the Rust numbers.
-3. An HTTP API (`GET /keys/{key}` with Go 1.22 patterns) and
-   `http.Server.Shutdown`. Repeat the Rust `spawn_blocking` experiment:
-   in Go there is nothing to bridge, because a blocking `fsync` only
-   blocks one goroutine. Measure it.
+| Step | Focus | Rust counterpart |
+|------|-------|------------------|
+| 5a | `encoding/binary`, `hash/crc32`, `io.ReadFull`, sentinel and wrapped errors, crash recovery, crash at every byte, **native fuzzing** | 8a + 8b |
+| 5b | segments, crash-safe compaction, `RWMutex` + writer `Mutex`, `-cpu` benchmarks, **Go and Rust reading each other's files** | 8c |
+| 5c | `net/http` API, `MaxBytesReader`, server timeouts, the `Shutdown` gotcha, **no `spawn_blocking`, measured** | 8d |
 
-Then go deeper with the standard library's own code (it's readable Go):
+**Read alongside:** the Go blog post "Go Fuzzing" (go.dev/doc/security/fuzz);
+the `net/http` `Server.Shutdown` docs; *Designing Data-Intensive
+Applications*, chapter 3.
+**Rebuild:** `replay` + `isTornTail` (5a), then `compactLocked` (5b).
+Run `TestCrashAtEveryByte` and the compaction tests.
+**Self-check:** Why didn't Go need kvs's `read_full`? Why did plain
+`go test` pass with the tombstone bug, and what did `-fuzz` write to
+`testdata/`? Why does Go's `Get` hold the read lock across the pread when
+Rust's doesn't, and what did the experiment print? Why can Go read the
+Rust store? Why does `GOMAXPROCS=1` still give a 37 µs GET while other
+requests fsync, and why are there 4 OS threads?
+
+## After the repo
+
+Read the standard library's own code (it's readable Go):
 `net/http/server.go`, `os/exec/exec.go`, `sync/pool.go`,
-`runtime/mgc.go` (the GC), `runtime/proc.go` (the scheduler).
+`sync/rwmutex.go`, `runtime/mgc.go` (the GC), `runtime/proc.go` (the
+scheduler, including `sysmon`). Then pick any exercise marked as a
+bigger one: a root filesystem for the container (4c), group commit
+(5c), or sharding the store's index (5b).
 
 ## Suggested calendar
 
@@ -166,4 +178,5 @@ Then go deeper with the standard library's own code (it's readable Go):
 | 4 | 3a, 3b |
 | 5 | 3c + the GC guide |
 | 6 | 4a, 4b |
-| 7 | 4c + the capstone (or the namespace exercises) |
+| 7 | 4c + the namespace exercises |
+| 8 | 5a, 5b, 5c (with the Rust kvs docs side by side) |
