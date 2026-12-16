@@ -10,7 +10,8 @@ difference.
 ```sh
 go run ./05-kvstore/cmd/kv set greeting hello
 go run ./05-kvstore/cmd/kv get greeting           # hello
-go run ./05-kvstore/cmd/kv stats                  # {"keys": 1, "log_bytes": 50, "stale_bytes": 25}
+go run ./05-kvstore/cmd/kv stats                  # {"keys": 1, "log_bytes": 50, "stale_bytes": 25, ...}
+go run ./05-kvstore/cmd/kv compact
 ```
 
 Those numbers (50 and 25) are identical to the Rust `kvs` demo for the
@@ -19,6 +20,7 @@ same commands: same format, same bytes.
 | Step | Commit | What it adds | Rust counterpart |
 |------|--------|--------------|------------------|
 | 5a | format, engine, recovery | `encoding/binary`, `hash/crc32`, `io.ReadFull`, `ReadAt`, sentinel and wrapped errors, torn-tail repair, crash at every byte, **native fuzzing** | 8a + 8b |
+| 5b | segments, compaction, concurrency | `sync.RWMutex` + writer `Mutex`, lock order, crash-safe compaction, `errors.Join`, `maps`/`slices`, `b.RunParallel` + `-cpu`, **reading and writing Rust's files** | 8c |
 
 ## Architecture
 
@@ -33,6 +35,10 @@ same commands: same format, same bytes.
  Set/Remove: append one record (O_APPEND), optional fsync
  Get: one map lookup + one pread (File.ReadAt)
  Open: replay the log; a bad tail is a crash (cut it off), a bad middle is corruption (error)
+
+ since 5b: segments 0000000002.log (sealed) 0000000003.log (active), the same names as Rust's kvs
+   Store ── writeMu sync.Mutex    one writer: Set, Remove, Compact            (lock order: writeMu → mu)
+         └─ mu      sync.RWMutex  index + map[gen]*os.File: Get holds RLock across its pread
 ```
 
 ---
@@ -170,3 +176,120 @@ by the fuzzer.
    calls `Sync` periodically. Which writes can be lost now?
 3. Write a log with Rust's `kvs` **8b** version (`data.log`) and open it
    with this step's Go store. It works because the format is the same.
+
+---
+
+## Step 5b: segments, compaction, concurrent reads
+
+### Same design as Rust's 8c
+
+- The log becomes **segments** named by generation (`0000000002.log`).
+  Only the newest receives appends, and only its tail may be repaired.
+  Damage in a sealed segment is a `*CorruptError`.
+- **Compaction** (`Compact()`, or automatically once stale bytes reach
+  `CompactionThreshold`, default 1 MiB) runs the same five crash-safe
+  steps: fsync the active segment, write live values to g+1 and fsync,
+  create g+2 and fsync the directory, swap, delete the old segments
+  oldest first. The tests are ports of the Rust ones: a crash at every
+  byte of the compacted segment, every state of the oldest-first
+  deletion, and the "newest first would resurrect `k0`" demonstration.
+- **Locks:** a `sync.Mutex` for the writer (`Set`, `Remove`, `Compact`)
+  and a `sync.RWMutex` for the index and the open segment files. The lock
+  order is always writer, then index, and `Remove` checks and appends
+  under the writer lock (`TestConcurrentRemovesSucceedExactlyOnce`: 100
+  rounds, 4 goroutines, exactly one success each, no duplicate
+  tombstone).
+
+### The one deliberate difference: holding the read lock across `pread`
+
+Rust's `get` copies the position and an `Arc<File>` under the read lock,
+**drops the lock**, then reads. The `Arc` keeps the file open even if
+compaction removes it from the map. Go has no reference-counted file
+handle. The nearest equivalent would be "never close replaced files and
+let the GC's `os.File` cleanup close them eventually", which ties file
+descriptors to GC timing. So `Get` **holds `RLock` during the `pread`**.
+Reads still run in parallel with each other, and compaction's exclusive
+swap simply waits for in-flight reads, after which it can close the old
+files immediately.
+
+**Experiment:** do it the Rust way without the `Arc` (copy the
+`*os.File`, `RUnlock`, then `ReadAt`):
+
+```text
+concurrency_test.go:42: fixed = "", read .../0000000001.log: file already closed
+```
+
+2 of 20 runs failed: compaction closed the segment between the unlock and
+the read. Note what *didn't* happen. Go's `os.File` returned a clean error
+instead of reading a recycled file descriptor (which in C++ would silently
+read whatever file now has that fd number). It's still a bug, but not
+memory corruption.
+
+### Parallel reads: `b.RunParallel` and `-cpu`
+
+```sh
+go test -run '^$' -bench ParallelGet -cpu 1,2,4,8,16 ./05-kvstore
+```
+
+`-cpu` reruns the benchmark with each `GOMAXPROCS`; `RunParallel` starts
+that many goroutines. 10,000 keys of 100 bytes, all in the page cache,
+i7-11850H:
+
+| Goroutines / threads | Go (`RWMutex`, lock held across pread) | Rust `kvs` (`RwLock`, lock released before pread) |
+|---|---|---|
+| 1 | 1.60 M gets/s | 1.40 M gets/s |
+| 2 | 2.58 M | 1.92 M |
+| 4 | 4.11 M | 3.06 M |
+| 8 | 5.41 M | 3.66 M |
+| 16 | 5.12 M | – |
+
+Both scale well below linearly, for the reason 8c measured: taking a read
+lock *writes* a shared reader count, so every core fights over one cache
+line (`RWMutex.RLock` is an atomic add on `readerCount`). Go is ahead
+here, but this isn't a language verdict: the Go benchmark formats keys
+into a reused buffer (`fmt.Appendf`), while the Rust one allocates a
+`String` per key with `format!` and clones an `Arc` per get. The
+point is the **shape**: the same lock gives the same ceiling in both
+languages.
+
+### Go and Rust read each other's files
+
+`testdata/rust-kvs/` was written by the Rust binary (set, overwrite,
+remove, `compact`, more sets).
+`TestReadsAStoreWrittenByRust` opens it, finds the 4 keys, gets the same
+stats the Rust CLI printed (`keys 4, log bytes 134, stale 0, segments
+2`), then writes, compacts and reopens it as a Go store. The other
+direction, by hand:
+
+```text
+$ kv -dir /tmp/x set written-by go; kv -dir /tmp/x set lang go; kv -dir /tmp/x set lang "go, then compacted"
+$ kvs --dir /tmp/x get lang                      # the Rust binary
+go, then compacted
+$ kvs --dir /tmp/x stats
+keys: 2   log bytes: 76   stale bytes: 18   segments: 1     ← identical to the Go stats
+```
+
+A binary format defined by explicit little-endian integers and a
+standard CRC is language-neutral. A C++ program that `fwrite`s a struct
+wouldn't be: padding and endianness would leak into the file.
+
+### Go concepts in this step
+
+- **`sync.RWMutex`**: `RLock`/`RUnlock` for readers, `Lock` for
+  writers. A pending `Lock` blocks *new* readers, so writers can't starve.
+- **`errors.Join`** (Go 1.20) in `closeAll`: several errors in one, still
+  inspectable with `errors.Is`.
+- **`maps.Clone`, `slices.Sorted(maps.Keys(m))`**: the compaction snapshot
+  and the oldest-first deletion order.
+- **`os.O_EXCL`** in `createSegment`: never overwrite an existing
+  segment, the same as Rust's `create_new(true)`.
+
+### Exercises (5b)
+
+4. Shard the index into 16 `RWMutex`-protected maps chosen by
+   `hash/maphash`, and rerun `-cpu 1,2,4,8,16`. Where is the ceiling now?
+5. Replace the `RWMutex` with `atomic.Pointer[index]` (copy-on-write):
+   readers take no lock at all. What does a `Set` cost now?
+6. Make `Get` release the lock before reading, safely: give each segment
+   a reference count (`atomic.Int32`) and close it when it drops to zero.
+   That's `Arc<File>`, written by hand.

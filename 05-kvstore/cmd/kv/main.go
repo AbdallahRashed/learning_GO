@@ -1,6 +1,6 @@
 // Command kv reads and writes a store directory.
 //
-//	kv [-dir kvs-data] set KEY VALUE | get KEY | rm KEY | stats
+//	kv [-dir kvs-data] set KEY VALUE | get KEY | rm KEY | stats | compact
 package main
 
 import (
@@ -25,7 +25,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	a := fl.Args()
 	usage := func() int {
-		fmt.Fprintln(stderr, "usage: kv [-dir D] set KEY VALUE | get KEY | rm KEY | stats")
+		fmt.Fprintln(stderr, "usage: kv [-dir D] set KEY VALUE | get KEY | rm KEY | stats | compact")
 		return 2
 	}
 	if len(a) == 0 {
@@ -48,6 +48,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	case a[0] == "rm" && len(a) == 2:
 		err = s.Remove([]byte(a[1]))
+	case a[0] == "compact" && len(a) == 1:
+		before := s.Stats().LogBytes
+		if err = s.Compact(); err == nil {
+			fmt.Fprintf(stdout, "%d -> %d bytes\n", before, s.Stats().LogBytes)
+		}
 	case a[0] == "stats" && len(a) == 1:
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")

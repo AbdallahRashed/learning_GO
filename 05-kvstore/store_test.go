@@ -4,7 +4,6 @@ import (
 	"errors"
 	"maps"
 	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -128,7 +127,7 @@ func TestCorruptionInTheMiddleIsReportedWithItsOffset(t *testing.T) {
 	set(t, s, "second", "2")
 	set(t, s, "third", "3")
 	s.Close()
-	path := filepath.Join(dir, logName)
+	path := segmentPath(dir, 1)
 	b, _ := os.ReadFile(path)
 	b[18+13] ^= 0xFF // inside the second record's key
 	os.WriteFile(path, b, 0o644)

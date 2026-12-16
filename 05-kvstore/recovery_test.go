@@ -4,14 +4,13 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func appendRaw(t *testing.T, dir string, b []byte) {
 	t.Helper()
-	f, err := os.OpenFile(filepath.Join(dir, logName), os.O_APPEND|os.O_WRONLY, 0)
+	f, err := os.OpenFile(segmentPath(dir, 1), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +44,7 @@ func TestTornTailsAreRepaired(t *testing.T) {
 			if r := s.Recovery(); r.Records != 2 || r.TruncatedBytes != int64(len(tail)) {
 				t.Fatalf("recovery %+v", r)
 			}
-			if info, _ := os.Stat(filepath.Join(dir, logName)); info.Size() != good {
+			if info, _ := os.Stat(segmentPath(dir, 1)); info.Size() != good {
 				t.Fatalf("file is %d bytes, want %d", info.Size(), good)
 			}
 			set(t, s, "c", "3") // and it's writable again
@@ -89,11 +88,11 @@ func TestCrashAtEveryByte(t *testing.T) {
 		points = append(points, checkpoint{s.Stats().LogBytes, maps.Clone(model)})
 	}
 	s.Close()
-	log, _ := os.ReadFile(filepath.Join(dir, logName))
+	log, _ := os.ReadFile(segmentPath(dir, 1))
 
 	for cut := int64(0); cut <= int64(len(log)); cut++ {
 		crashed := t.TempDir()
-		os.WriteFile(filepath.Join(crashed, logName), log[:cut], 0o644)
+		os.WriteFile(segmentPath(crashed, 1), log[:cut], 0o644)
 		s, err := Open(crashed, Options{})
 		if err != nil {
 			t.Fatalf("crash at byte %d: %v", cut, err)
