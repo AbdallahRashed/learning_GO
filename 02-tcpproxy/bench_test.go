@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 )
 
 // Throughput through the proxy on loopback: client → proxy → backend,
@@ -19,8 +20,22 @@ func BenchmarkRelay(b *testing.B) {
 		}
 		c.Write(buf[:])
 	}
-	addr, _ := startProxy(b, &Proxy{Backends: []*Backend{NewBackend(startBackend(b, sink))}, Logger: quiet})
+	backend := startBackend(b, sink)
+	for _, bc := range []struct {
+		name string
+		idle time.Duration
+	}{
+		{"splice", 0},                      // both sides *net.TCPConn
+		{"idle-timeout", 30 * time.Second}, // wrapped: userspace copy
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			addr, _ := startProxy(b, &Proxy{Backends: []*Backend{NewBackend(backend)}, IdleTimeout: bc.idle, Logger: quiet})
+			relayOnce(b, addr)
+		})
+	}
+}
 
+func relayOnce(b *testing.B, addr string) {
 	const size = 64 << 20
 	chunk := make([]byte, 1<<20)
 	b.SetBytes(size)

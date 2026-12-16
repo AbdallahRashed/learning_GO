@@ -8,7 +8,10 @@ zero-copy, timeouts, health checks, graceful shutdown.
 
 ```sh
 go run ./02-tcpproxy/cmd/tcpproxy -listen 127.0.0.1:8080 \
-    -backend 127.0.0.1:9001 -backend 127.0.0.1:9002 -balance leastconn
+    -backend 127.0.0.1:9001 -backend 127.0.0.1:9002 -balance leastconn \
+    -max-conns 10000 -drain 10s -admin 127.0.0.1:9090
+curl -s 127.0.0.1:9090/metrics
+go tool pprof http://127.0.0.1:9090/debug/pprof/profile?seconds=10    # live CPU profile
 ```
 
 ```text
@@ -20,6 +23,7 @@ time=... level=INFO msg="connection closed" client=127.0.0.1:39914 backend=127.0
 |------|--------|--------------|
 | 2a | single backend | `net.Listener`/`net.Conn`, goroutine per connection, `io.Copy` + `splice(2)`, half-close, `context.AfterFunc`, `log/slog` |
 | 2b | load balancing | interfaces as strategies, atomics, `noCopy`/vet, passive + active health checks, panic mode, `testing/synctest` |
+| 2c | production concerns | graceful drain (`context.WithoutCancel`), semaphore channels, deadlines, wrapper costs, `net/http` + `pprof` admin API |
 
 ## Architecture
 
@@ -38,7 +42,12 @@ time=... level=INFO msg="connection closed" client=127.0.0.1:39914 backend=127.0
    every Interval: probe (TCP connect) ──► Fall failures in a row: down
                                        └─► Rise successes in a row: up
 
- ctx cancelled ──► listener + all sockets closed (context.AfterFunc), Serve waits for every goroutine
+ ctx cancelled ──► listener closed: new clients refused
+               └─► drain: wait for connections ─ DrainTimeout ─► forceClose() (connCtx) closes the rest
+ MaxConns: a slot from `slots chan struct{}` before each Accept (backpressure into the listen backlog)
+ IdleTimeout > 0: relay wraps both conns in idleConn (deadlines, shared last-activity) ─ no splice
+
+ AdminHandler (net/http ServeMux): GET /metrics (JSON Stats) · GET /debug/pprof/* (live profiling)
 ```
 
 ---
@@ -322,3 +331,163 @@ under test.
    weighted round-robin" (nginx's algorithm).
 6. An HTTP health probe: `GET /healthz` must return 200. Test it with
    `httptest.NewServer` (real network: you can't use `synctest` here. Why?).
+
+---
+
+## Step 2c: graceful drain, limits, idle timeouts, admin API
+
+### Graceful drain: two contexts
+
+Deploying a new version means stopping the old one. Cutting every
+connection at that moment breaks clients mid-request. A graceful
+shutdown **stops accepting, lets open connections finish, and only then
+closes what's left**:
+
+```go
+stop := context.AfterFunc(ctx, func() { ln.Close() })          // ctx: "stop accepting"
+connCtx, forceClose := context.WithCancel(context.WithoutCancel(ctx)) // connCtx: "kill connections"
+...
+conns.Go(func() { p.handle(connCtx, client) })
+...
+func (p *Proxy) drain(conns *sync.WaitGroup, forceClose context.CancelFunc) {
+    select {
+    case <-done:              // every connection finished on its own
+    case <-timer.C:           // DrainTimeout
+        forceClose()          // closes the stragglers' sockets
+        <-done
+    }
+}
+```
+
+The key is that connections must **not** use `ctx`. Cancelling it must
+stop the listener only. `context.WithoutCancel(ctx)` (Go 1.21) keeps the
+parent's values but drops its cancellation, and `WithCancel` on top of it
+gives an independent kill switch. Live demo (`-drain 3s`, a client that
+sends its request 1.5 s after connecting):
+
+```text
+level=INFO msg=draining connections=1 timeout=3s
+new client during drain: 000 (000 = refused)
+HTTP/1.0 200 OK                         ← the slow client still got its answer
+level=INFO msg="shut down"
+```
+
+`net/http` has the same thing built in (`http.Server.Shutdown(ctx)`),
+which the admin server uses. The CLI also calls `stop()` from
+`NotifyContext` as soon as the first signal arrives, so **a second
+Ctrl-C kills the process immediately**, the convention for servers.
+
+### `MaxConns`: a channel as a semaphore
+
+```go
+slots := make(chan struct{}, p.MaxConns)
+slots <- struct{}{}   // acquire (blocks when full)
+<-slots               // release
+```
+
+A buffered channel of empty structs is Go's counting semaphore (`struct{}`
+is zero bytes). The slot is taken **before** `Accept`, so at the limit the
+proxy simply stops accepting. New clients' handshakes still complete in
+the kernel, and they wait in the **listen backlog** until a slot frees.
+`TestMaxConnsAppliesBackpressure` shows exactly that: the third client
+connects and sends a byte, gets nothing for 200 ms, and is served as soon
+as the first client leaves. (The alternative, accept-then-close, gives
+faster failure but no queueing. Which is better depends on the clients.)
+
+A detail that matters: when unlimited, `slots` is **`nil`**, and the code
+checks `slots != nil` before using it. A send on a nil channel blocks
+forever, which is occasionally useful in a `select` (it disables a case)
+and fatal everywhere else.
+
+### Idle timeouts, and what a wrapper costs
+
+`SetReadDeadline(t)` makes a blocked `Read` fail with
+`os.ErrDeadlineExceeded` at time `t`. `idleConn` re-arms it before each
+read and write. On a timeout it gives up only if the **other direction** has
+been quiet too (a shared `atomic.Int64` with the last activity time). A
+client downloading a big file sends nothing for minutes, and that's not
+idle. `TestIdleTimeout` checks both cases.
+
+But `idleConn` isn't a `*net.TCPConn`, so `io.Copy` can't `splice`:
+
+| `BenchmarkRelay` (64 MiB, loopback) | Throughput |
+|---|---|
+| no idle timeout (`splice`) | **4.0 GB/s** |
+| `-idle-timeout 30s` (userspace copy + deadlines) | 2.45 GB/s (−40%) |
+
+Almost all of the loss is the userspace copy (2a measured 2.5 GB/s for
+it); re-arming deadlines is cheap. That's why `IdleTimeout` defaults to
+off. Exercise 7 gets both features.
+
+**Bug caught by the tests:** the first `idleConn` broke half-close.
+`TestHalfCloseWithIdleTimeout` failed with `reply ""`. Embedding the
+`net.Conn` *interface* promotes only its methods, `CloseWrite` isn't one,
+so `copyAndCloseWrite`'s type assertion failed and it fell back to
+`Close()`. It's the same trap as project 1's `countingFile`, and the fix
+is the same: forward the optional method by hand. The general lesson:
+**every wrapper type in Go must decide which optional interfaces to
+re-expose** (`CloseWrite`, `ReadFrom`, `WriteTo`, `http.Flusher`,
+`http.Hijacker`...). Embedding the concrete `*net.TCPConn` instead would
+promote *all* of them, including `ReadFrom`, which would then bypass the
+wrapper's `Write` deadline. Neither choice is automatically right.
+
+### The admin API: `net/http` and `pprof`
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /metrics", ...)              // Go 1.22 patterns: method + path
+mux.HandleFunc("GET /debug/pprof/", pprof.Index)
+```
+
+- **Method patterns** (Go 1.22): `"GET /metrics"` also answers `POST` with
+  `405 Method Not Allowed` automatically (tested).
+- **`pprof` in production**: `go tool pprof
+  http://host:9090/debug/pprof/profile?seconds=10` records a live CPU
+  profile of the running proxy. `/debug/pprof/goroutine?debug=1` lists
+  every goroutine with its stack; the test checks that the relay
+  goroutines show up. Go ships this in the standard library; C++ and Rust
+  services need perf, an agent, or a crate.
+- **The side-effect import trap:** `import _ "net/http/pprof"` registers
+  handlers on `http.DefaultServeMux` from an `init()` function, so any
+  server using the default mux suddenly exposes profiling, possibly to
+  the internet. The code uses its own mux and registers explicitly.
+- **`httptest.NewRecorder()`** calls a handler without any server or
+  socket: the fastest way to test HTTP code.
+- `Stats()` reads each atomic separately, so the snapshot isn't
+  consistent as a whole. For monitoring that's normal and fine; a
+  consistent snapshot would need a lock on the hot path.
+
+### Two test bugs, one lesson
+
+Both projects so far hit the same mistake in **test helpers**: receiving a
+single result twice.
+
+- 2a: `stop()` waited on `done` from both the test and `t.Cleanup` (fixed
+  with `sync.OnceFunc`).
+- 2c: `serveCtx` sent Serve's error on a channel; the test received it,
+  then the cleanup waited for a second value forever (`go test -timeout
+  30s` dumped the goroutines: `serveCtx.func2 [chan receive]`). Fixed by
+  **closing** a `done` channel: a send is received once, a close is seen
+  by every receiver.
+
+### C++ vs Rust vs Go
+
+| | C++ | Rust (tokio) | Go |
+|---|---|---|---|
+| Graceful shutdown | flags + condition variables, by hand | `CancellationToken` + `TaskTracker` (learning_rust 4b) | two contexts + `WaitGroup`; `http.Server.Shutdown` built in |
+| Semaphore | `std::counting_semaphore` (C++20) | `tokio::sync::Semaphore` | `make(chan struct{}, n)` |
+| Socket timeouts | `setsockopt(SO_RCVTIMEO)` or the event loop's timers | `tokio::time::timeout(fut)` | `SetReadDeadline`: absolute time, wakes the blocked goroutine |
+| Wrapping a socket | a decorator class; virtual calls | a wrapper type implementing `AsyncRead/AsyncWrite` | embed `net.Conn`; re-expose optional interfaces by hand |
+| Live profiling | perf, eBPF, vendor agents | perf, `tokio-console` | `net/http/pprof`, in the standard library |
+
+### Exercises (2c)
+
+7. **Idle timeout without losing `splice`.** Copy in chunks with
+   `io.CopyN(dst, src, 1<<20)`. `*net.TCPConn.ReadFrom` still splices from
+   an `*io.LimitedReader`. Update the activity time between chunks. What
+   goes wrong for a slow interactive session that sends 10 bytes per
+   second, and how would you fix it?
+8. Change `MaxConns` to accept-then-close (refuse over the limit). Write
+   a test that tells the two behaviours apart.
+9. Add `/metrics` in the Prometheus text format (`# TYPE tcpproxy_active
+   gauge` ...) without any dependency.

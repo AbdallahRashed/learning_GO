@@ -20,25 +20,44 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Proxy relays every accepted connection to one of Backends.
 //
-// Backends is required; every other field has a sensible default.
+// Backends is required; every other field has a sensible default. A
+// Proxy must not be copied after first use (it contains atomics).
 type Proxy struct {
 	Backends    []*Backend
 	Balancer    Balancer      // default &RoundRobin{}
 	DialTimeout time.Duration // default 5s
 	Logger      *slog.Logger  // default slog.Default()
 
+	// MaxConns caps concurrent connections; 0 means no limit. At the cap
+	// the proxy stops calling Accept, so new clients wait in the kernel's
+	// listen backlog (backpressure) rather than being refused.
+	MaxConns int
+	// IdleTimeout closes a connection after this long with no data in
+	// either direction; 0 means never. It costs zero-copy relaying, see
+	// idle.go.
+	IdleTimeout time.Duration
+	// DrainTimeout is how long Serve waits for open connections to finish
+	// after ctx is cancelled, before closing them; 0 closes them at once.
+	DrainTimeout time.Duration
+
+	accepted atomic.Uint64
+	active   atomic.Int64
 	initOnce sync.Once // sets the default Balancer exactly once, race-free
 }
 
 // Serve accepts connections on ln until ctx is cancelled, relaying each
-// to the backend. When ctx is cancelled it closes ln and every open
-// connection, waits for all connection goroutines to finish, and returns
-// nil. Any other Accept failure is returned.
+// to a backend.
+//
+// When ctx is cancelled, Serve closes ln at once (new clients are
+// refused), lets open connections finish for up to DrainTimeout, then
+// closes whatever is left. It returns nil after every connection
+// goroutine has finished. Any other Accept failure is returned.
 func (p *Proxy) Serve(ctx context.Context, ln net.Listener) error {
 	if len(p.Backends) == 0 {
 		return errors.New("tcpproxy: no backends")
@@ -54,15 +73,40 @@ func (p *Proxy) Serve(ctx context.Context, ln net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
 
+	// Connections don't use ctx directly: cancelling ctx must not cut them
+	// off while draining. They get connCtx, which keeps ctx's values but
+	// not its cancellation (WithoutCancel, Go 1.21) and is cancelled only
+	// by forceClose.
+	connCtx, forceClose := context.WithCancel(context.WithoutCancel(ctx))
+	defer forceClose()
 	var conns sync.WaitGroup
-	defer conns.Wait()
+
+	// A buffered channel as a counting semaphore: sending takes a slot,
+	// receiving gives it back. nil when unlimited: a nil channel is never
+	// ready, so it must not be used in the select below.
+	var slots chan struct{}
+	if p.MaxConns > 0 {
+		slots = make(chan struct{}, p.MaxConns)
+	}
 
 	var backoff time.Duration
 	for {
+		if slots != nil {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				p.drain(&conns, forceClose)
+				return nil
+			}
+		}
 		client, err := ln.Accept()
 		if err != nil {
+			if slots != nil {
+				<-slots
+			}
 			if ctx.Err() != nil {
-				return nil // we closed the listener: normal shutdown
+				p.drain(&conns, forceClose) // we closed the listener: normal shutdown
+				return nil
 			}
 			// Typically EMFILE (out of file descriptors): retrying at once
 			// would spin at 100% CPU. Back off, as net/http does.
@@ -72,16 +116,71 @@ func (p *Proxy) Serve(ctx context.Context, ln net.Listener) error {
 				time.Sleep(backoff)
 				continue
 			}
+			forceClose()
+			conns.Wait()
 			return err
 		}
 		backoff = 0
-		conns.Go(func() { p.handle(ctx, client) })
+		p.accepted.Add(1)
+		conns.Go(func() {
+			if slots != nil {
+				defer func() { <-slots }()
+			}
+			p.handle(connCtx, client)
+		})
 	}
+}
+
+// drain waits for every connection to finish, or until DrainTimeout,
+// after which it closes the remaining ones and waits for those too.
+func (p *Proxy) drain(conns *sync.WaitGroup, forceClose context.CancelFunc) {
+	done := make(chan struct{})
+	go func() { conns.Wait(); close(done) }()
+
+	if n := p.active.Load(); n > 0 {
+		p.logger().Info("draining", "connections", n, "timeout", p.DrainTimeout)
+	}
+	timer := time.NewTimer(p.DrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		p.logger().Warn("drain timeout: closing connections", "connections", p.active.Load())
+		forceClose()
+		<-done
+	}
+}
+
+// Stats is a point-in-time snapshot, for the admin endpoint.
+type Stats struct {
+	Accepted uint64         `json:"accepted"`
+	Active   int64          `json:"active"`
+	Backends []BackendStats `json:"backends"`
+}
+
+type BackendStats struct {
+	Addr    string `json:"addr"`
+	Healthy bool   `json:"healthy"`
+	Active  int64  `json:"active"`
+	Total   uint64 `json:"total"`
+}
+
+// Stats reads every counter. Each value is read atomically, but the
+// snapshot as a whole is not: a connection may finish between two reads.
+// For monitoring that's fine.
+func (p *Proxy) Stats() Stats {
+	s := Stats{Accepted: p.accepted.Load(), Active: p.active.Load()}
+	for _, b := range p.Backends {
+		s.Backends = append(s.Backends, BackendStats{b.Addr, b.Healthy(), b.Active(), b.Total()})
+	}
+	return s
 }
 
 // handle owns client: it always closes it.
 func (p *Proxy) handle(ctx context.Context, client net.Conn) {
 	defer client.Close()
+	p.active.Add(1)
+	defer p.active.Add(-1)
 	log := p.logger().With("client", client.RemoteAddr().String())
 	start := time.Now()
 
@@ -103,7 +202,13 @@ func (p *Proxy) handle(ctx context.Context, client net.Conn) {
 	})
 	defer stop()
 
-	up, down := relay(client, backend)
+	var up, down int64
+	if p.IdleTimeout > 0 {
+		c, b := newIdlePair(client, backend, p.IdleTimeout)
+		up, down = relay(c, b)
+	} else {
+		up, down = relay(client, backend) // both *net.TCPConn: splice
+	}
 	log.Info("connection closed", "backend", b.Addr,
 		"up", up, "down", down, "duration", time.Since(start).Round(time.Millisecond))
 }
