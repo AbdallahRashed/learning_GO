@@ -1,0 +1,7 @@
+# Built binaries (go build -o bin/...)
+/bin/
+# Test and profiling artifacts
+*.test
+*.prof
+*.out
+coverage.html
