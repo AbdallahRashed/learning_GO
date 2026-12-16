@@ -50,6 +50,11 @@ type Program struct {
 	// StopTimeout is how long a program gets to exit after SIGTERM before
 	// it (and its process group) is sent SIGKILL. Default 5s.
 	StopTimeout Duration `json:"stop_timeout"`
+	// Isolate runs the program in new user, PID, mount, UTS and IPC
+	// namespaces: a minimal container (see isolate.go). The binary must
+	// call MaybeRunInit at the start of main.
+	Isolate  bool   `json:"isolate"`
+	Hostname string `json:"hostname"` // inside the container; default Name
 }
 
 // ExitStatus describes how one run of a program ended.
@@ -190,6 +195,12 @@ func (s *Supervisor) runOnce(ctx context.Context, p Program) ExitStatus {
 		// Linux: if the supervisor dies (even by SIGKILL), the kernel sends
 		// SIGKILL to the child. No orphans when the supervisor crashes.
 		Pdeathsig: syscall.SIGKILL,
+	}
+	if p.Isolate {
+		var err error
+		if cmd, err = s.isolatedCommand(p); err != nil {
+			return s.exited(p, ExitStatus{Code: -1, Err: err})
+		}
 	}
 
 	// Our own pipes rather than cmd.StdoutPipe(): we keep the read ends,

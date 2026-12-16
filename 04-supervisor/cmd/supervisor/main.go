@@ -26,6 +26,10 @@ type config struct {
 }
 
 func main() {
+	// First thing: if we were re-executed as an isolated program's init
+	// (PID 1 inside its namespaces), become that and never return.
+	supervisor.MaybeRunInit()
+
 	path := flag.String("config", "", "JSON config `file` (required)")
 	flag.Parse()
 	if *path == "" {

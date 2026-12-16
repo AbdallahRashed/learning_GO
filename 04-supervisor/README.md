@@ -8,6 +8,7 @@ container).
 
 ```sh
 go run ./04-supervisor/cmd/supervisor -config 04-supervisor/examples/demo.json
+go build -o bin/supervisor ./04-supervisor/cmd/supervisor && bin/supervisor -config 04-supervisor/examples/container.json
 ```
 
 ```text
@@ -25,6 +26,7 @@ level=ERROR msg="giving up" program=flaky restarts=3 last="exit code 1"
 |------|--------|--------------|
 | 4a | run and restart | `os/exec`, pipes, wait statuses, restart policies, exponential backoff, JSON config with a custom unmarshaler, the helper-process test pattern |
 | 4b | signals and process groups | `Setpgid`, `kill(-pgid)`, SIGTERM → SIGKILL escalation, orphans and leftovers, `Pdeathsig`, `os.Pipe` and fd inheritance, `signal.Notify`, forwarding |
+| 4c | a mini container | Linux namespaces via `Cloneflags`, uid mapping, re-exec of `/proc/self/exe`, PID 1 duties: signals, zombie reaping, exit codes |
 
 ## Architecture
 
@@ -41,6 +43,11 @@ level=ERROR msg="giving up" program=flaky restarts=3 last="exit code 1"
    ctx cancelled ──► kill(-pgid, SIGTERM) ── stop_timeout ──► kill(-pgid, SIGKILL)
    main process exits ──► leftovers in the group? same treatment ──► pipes reach EOF ──► done
    SIGHUP/USR1/USR2 to the supervisor ──► Signal(): forwarded to each main process
+
+ since 4c, "isolate": true:
+   clone(NEWUSER|NEWPID|NEWNS|NEWUTS|NEWIPC) ──► /proc/self/exe __supervisor_init__ -- cmd...   (PID 1)
+        init: sethostname, mounts private, fresh /proc, signal.Notify ──► start cmd (PID n)
+              loop: forward signals to cmd · on SIGCHLD wait4(-1) reaps everything · exit with cmd's status
 ```
 
 ---
@@ -380,3 +387,158 @@ assembly-level path. Step 4c relies on exactly that menu.
 6. Replace `syscall.Kill(pid, sig)` in `Signal` with a pidfd
    (`golang.org/x/sys/unix.PidfdOpen` + `PidfdSendSignal`) to close the
    PID-reuse window completely.
+
+---
+
+## Step 4c: a mini container with Linux namespaces
+
+A "container" isn't a kernel object. It's an ordinary process started in
+new **namespaces** (and usually cgroups, a filesystem image and a seccomp
+filter). With `"isolate": true`, the supervisor does the namespace part:
+
+```text
+$ bin/supervisor -config 04-supervisor/examples/container.json
+[box] I am root on minibox
+[box]     PID USER     COMMAND
+[box]       1 root     /home/.../bin/supervisor __supervisor_init__ -- sh -c ...
+[box]       9 root     sh -c echo "I am $(id -un) on $(hostname)"; ps -o pid,user,args
+[box]      12 root     ps -o pid,user,args
+host still sees its own /proc: 475 processes, hostname cmtcleu82115774
+```
+
+No sudo: unprivileged **user namespaces** make it possible.
+
+### Namespaces: one `clone(2)` flag each
+
+```go
+cmd.SysProcAttr = &syscall.SysProcAttr{
+    Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS |
+                syscall.CLONE_NEWUTS  | syscall.CLONE_NEWIPC,
+    UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+    GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+}
+```
+
+| Namespace | What the program gets | Seen in the demo |
+|-----------|----------------------|------------------|
+| user | its own uid/gid table: uid 0 inside = your uid outside | `I am root` (with no power outside) |
+| PID | its own process numbers, starting at 1 | `ps` shows 3 processes, init is PID 1 |
+| mount | its own mount table | a fresh `/proc` that doesn't touch the host's |
+| UTS | its own hostname | `minibox` |
+| IPC | its own SysV IPC and POSIX message queues | |
+
+The user namespace comes first and makes the rest possible: as "root"
+over the new namespaces, the child may set a hostname and mount `/proc`
+inside them, and nothing else. Go writes the `uid_map`/`gid_map` files
+(and `setgroups=deny`) for you. This machine restricts unprivileged user
+namespaces through AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`),
+so I checked first that a plain Go binary may still create them. The tests
+call `needUserNamespaces` and skip where they can't.
+
+### Re-exec yourself: `/proc/self/exe` as the init
+
+Some setup has to happen **inside** the new namespaces, before the
+program starts: setting the hostname and mounting `/proc`. Go doesn't
+allow code between fork and exec (4b), so the supervisor re-executes
+**itself**:
+
+```go
+self, _ := os.Executable()      // /proc/self/exe
+exec.Command(self, "__supervisor_init__", "--", "sh", "-c", ...)
+
+func main() {
+    supervisor.MaybeRunInit()   // first line of main: "am I an init?"
+    ...
+```
+
+That's exactly what runc (`runc init`), Docker's `--init` (tini) and
+`docker-init` do. The tests work the same way: `TestMain` calls
+`MaybeRunInit`, so the test binary is its own container init.
+
+`setupNamespaces` then:
+
+1. `Sethostname("minibox")`
+2. `Mount("", "/", "", MS_REC|MS_PRIVATE)`: the new mount namespace is a
+   copy still connected to the host's by mount **propagation**. Making
+   everything private first means the next mount can't leak out.
+3. `Mount("proc", "/proc", "proc", ...)`: `/proc` shows the PID namespace
+   it was mounted in, and the inherited one shows the host.
+
+### PID 1 is special
+
+The first process in a PID namespace has three duties that no other
+process has. A container whose main process doesn't know about them
+(a Node.js or Python app run directly as PID 1) is a classic Docker bug.
+
+**1. Signals.** The kernel **drops** signals sent to PID 1 for which it
+has no handler, even SIGTERM, so `docker stop` would wait out the timeout
+and SIGKILL. Our init installs handlers with `signal.Notify` *before*
+starting the program, and forwards them (`TestIsolatedInitForwardsSignals`:
+a `trap HUP` in the container fires).
+
+**2. Reaping zombies.** When a process dies, its parent must `wait` for
+it; until then it's a zombie (state `Z`), holding a PID. Orphans are
+re-parented to PID 1, so PID 1 has to wait for children it never started.
+The init loops on `Wait4(-1, WNOHANG)` on every SIGCHLD.
+
+**Experiment:** wait only for the main child (`Wait4(mainPID, ...)`):
+
+```text
+--- FAIL: TestIsolatedInitReapsOrphans
+        [orphans] zombies=1
+```
+
+The test's shell starts `sleep` in the background from a sub-shell that
+exits at once, so `sleep` is re-parented to init. Without the reaper it
+stays a zombie. On the host, 4b's orphan was adopted by `systemd --user`,
+a subreaper. Inside the container, *we* are that subreaper.
+
+**3. Exit status, and everything else dies with it.** The init exits with
+the program's exit code (`128 + signal` if it was killed, the shell
+convention). `TestIsolatedExitCodeIsPassedThrough` checks `exit 7`. When
+PID 1 exits, the kernel **kills every process left in the namespace**, so
+leftovers are impossible by construction. That's stronger than 4b's
+process-group cleanup, which a process can escape with `setsid`.
+
+### A measurement that changed a test
+
+The first version asserted that the shell is PID 2 ("init is 1, its first
+child is 2"). It was 9, or 10 on another run. **Threads take PIDs too.**
+Go's runtime started several OS threads in init before it forked the
+shell, and on Linux every thread gets an ID from the same PID space. The
+test now checks what matters: PID 1 is our init (`/proc/1/cmdline`
+contains `__supervisor_init__`), and only a handful of processes are
+visible.
+
+### What's missing for a real container
+
+| Real containers also have | Kernel feature | Next step here |
+|---------------------------|----------------|----------------|
+| Their own filesystem (an image) | `pivot_root` into an unpacked rootfs | exercise 7 |
+| Their own network stack | `CLONE_NEWNET` + a veth pair | exercise 8 (the TCP stack from learning_rust used a netns) |
+| CPU and memory limits | cgroups v2 (`/sys/fs/cgroup/.../memory.max`) | exercise 9 |
+| A restricted set of syscalls | seccomp filters, dropped capabilities | read runc's source |
+
+### C++ vs Rust vs Go
+
+| | C++ | Rust | Go |
+|---|---|---|---|
+| Namespaces | `clone(2)` with a stack you allocate, or `unshare(2)` | `nix::sched::clone`/`unshare`, or `pre_exec` (unsafe) | `SysProcAttr.Cloneflags` + `UidMappings`: no unsafe, no stack |
+| Setup inside the container | code between `clone` and `exec` | `pre_exec` closure (unsafe, async-signal-safe only) | re-exec `/proc/self/exe` (runc's approach; Go can't run code in the forked child) |
+| Real-world runtime | crun (C) | youki | runc, containerd, Docker, Kubernetes: the container ecosystem is mostly Go |
+
+Docker and Kubernetes are written in Go, and the patterns in this project
+(`SysProcAttr`, re-exec as init, signal forwarding, reaping) are the
+ones runc and containerd use.
+
+### Exercises (4c)
+
+7. **A root filesystem.** Download an Alpine minirootfs, then in the init:
+   bind-mount it onto itself, `pivot_root` into it, unmount the old root.
+   Now `ls /` shows Alpine.
+8. **Network isolation.** Add `CLONE_NEWNET`. What does `ip link` show
+   inside? Why can't the program reach the internet any more?
+9. **A memory limit.** On a cgroups-v2 system with delegation (`systemd-run
+   --user --scope -p Delegate=yes`), create a child cgroup, write
+   `memory.max`, put the container's PID in `cgroup.procs`, and run
+   `03-memlab/cmd/gcdemo` inside. Compare with `GOMEMLIMIT` from 3b.

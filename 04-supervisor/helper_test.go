@@ -27,6 +27,7 @@ func helper(script ...string) []string {
 // TestMain runs before any test. Setting the variable here makes every
 // child we start (which inherits our environment) act as the helper.
 func TestMain(m *testing.M) {
+	MaybeRunInit() // this binary is also the init of isolated programs (4c)
 	os.Setenv("SUPERVISOR_HELPER", "1")
 	// Under -race, a binary exiting with status 0 sleeps 1 s so that other
 	// goroutines can still report races. Our children are copies of this

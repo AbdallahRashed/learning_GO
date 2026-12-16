@@ -1,0 +1,11 @@
+{
+  "programs": [
+    {
+      "name": "box",
+      "isolate": true,
+      "hostname": "minibox",
+      "restart": "never",
+      "command": ["sh", "-c", "echo \"I am $(id -un) on $(hostname)\"; ps -o pid,user,args"]
+    }
+  ]
+}
