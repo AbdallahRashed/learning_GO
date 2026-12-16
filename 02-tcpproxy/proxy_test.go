@@ -89,7 +89,7 @@ func dial(t *testing.T, addr string) *net.TCPConn {
 }
 
 func TestRelaysBothDirections(t *testing.T) {
-	addr, _ := startProxy(t, &Proxy{Backend: startBackend(t, echo), Logger: quiet})
+	addr, _ := startProxy(t, &Proxy{Backends: []*Backend{NewBackend(startBackend(t, echo))}, Logger: quiet})
 	c := dial(t, addr)
 
 	// 8 MiB of random bytes: bigger than any socket buffer, so both copy
@@ -117,7 +117,7 @@ func TestHalfCloseIsForwarded(t *testing.T) {
 		n, _ := io.Copy(io.Discard, c) // until EOF
 		fmt.Fprintf(c, "received %d bytes\n", n)
 	}
-	addr, _ := startProxy(t, &Proxy{Backend: startBackend(t, counter), Logger: quiet})
+	addr, _ := startProxy(t, &Proxy{Backends: []*Backend{NewBackend(startBackend(t, counter))}, Logger: quiet})
 	c := dial(t, addr)
 	c.Write(bytes.Repeat([]byte("x"), 12345))
 	c.CloseWrite()
@@ -135,7 +135,7 @@ func TestBackendDownClosesClient(t *testing.T) {
 	deadAddr := ln.Addr().String()
 	ln.Close() // nothing listens there now: connections are refused
 
-	addr, _ := startProxy(t, &Proxy{Backend: deadAddr, Logger: quiet})
+	addr, _ := startProxy(t, &Proxy{Backends: []*Backend{NewBackend(deadAddr)}, Logger: quiet})
 	c := dial(t, addr)
 	start := time.Now()
 	if n, err := c.Read(make([]byte, 1)); err != io.EOF {
@@ -147,7 +147,7 @@ func TestBackendDownClosesClient(t *testing.T) {
 }
 
 func TestManyConcurrentClients(t *testing.T) {
-	addr, _ := startProxy(t, &Proxy{Backend: startBackend(t, echo), Logger: quiet})
+	addr, _ := startProxy(t, &Proxy{Backends: []*Backend{NewBackend(startBackend(t, echo))}, Logger: quiet})
 	var wg sync.WaitGroup
 	errs := make(chan error, 100)
 	for i := range 100 {
@@ -178,7 +178,7 @@ func TestManyConcurrentClients(t *testing.T) {
 // waits for every connection goroutine before returning.
 func TestShutdownClosesActiveConnections(t *testing.T) {
 	before := runtime.NumGoroutine()
-	addr, stop := startProxy(t, &Proxy{Backend: startBackend(t, echo), Logger: quiet})
+	addr, stop := startProxy(t, &Proxy{Backends: []*Backend{NewBackend(startBackend(t, echo))}, Logger: quiet})
 	c := dial(t, addr)
 	c.Write([]byte("ping"))
 	buf := make([]byte, 4)

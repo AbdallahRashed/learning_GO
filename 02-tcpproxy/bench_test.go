@@ -19,7 +19,7 @@ func BenchmarkRelay(b *testing.B) {
 		}
 		c.Write(buf[:])
 	}
-	addr, _ := startProxy(b, &Proxy{Backend: startBackend(b, sink), Logger: quiet})
+	addr, _ := startProxy(b, &Proxy{Backends: []*Backend{NewBackend(startBackend(b, sink))}, Logger: quiet})
 
 	const size = 64 << 20
 	chunk := make([]byte, 1<<20)

@@ -7,7 +7,8 @@ it exercises everything about network programming: sockets, half-close,
 zero-copy, timeouts, health checks, graceful shutdown.
 
 ```sh
-go run ./02-tcpproxy/cmd/tcpproxy -listen 127.0.0.1:8080 -backend 127.0.0.1:9000
+go run ./02-tcpproxy/cmd/tcpproxy -listen 127.0.0.1:8080 \
+    -backend 127.0.0.1:9001 -backend 127.0.0.1:9002 -balance leastconn
 ```
 
 ```text
@@ -18,20 +19,26 @@ time=... level=INFO msg="connection closed" client=127.0.0.1:39914 backend=127.0
 | Step | Commit | What it adds |
 |------|--------|--------------|
 | 2a | single backend | `net.Listener`/`net.Conn`, goroutine per connection, `io.Copy` + `splice(2)`, half-close, `context.AfterFunc`, `log/slog` |
+| 2b | load balancing | interfaces as strategies, atomics, `noCopy`/vet, passive + active health checks, panic mode, `testing/synctest` |
 
 ## Architecture
 
 ```text
-               tcpproxy.Serve(ctx, ln)
- client ──► ln.Accept() ──► go handle(conn) ──► net.Dialer.DialContext(backend)
-                                  │
-                                  └─ relay(client, backend)
-                                       ├─ go io.Copy(backend, client); backend.CloseWrite()
-                                       └─ go io.Copy(client, backend); client.CloseWrite()
+                         tcpproxy.Serve(ctx, ln)
+ client ──► Accept ──► go handle(conn)
+                          │ connect(): candidates = healthy backends not tried yet
+                          │            (all of them if none is healthy: panic mode)
+                          │            b := Balancer.Pick(candidates)    RoundRobin | LeastConn
+                          │            dial b ── fails ──► mark b down, try the next
+                          ▼
+                       relay(client, backend)   2 × io.Copy (splice) + half-close
+                       b.active ±1, b.total +1  (atomics, read by LeastConn)
 
- ctx cancelled ──► context.AfterFunc: ln.Close()        → Accept returns, Serve stops accepting
-               └─► context.AfterFunc: client/backend.Close() → blocked copies return
- Serve returns only after every connection goroutine has finished (WaitGroup)
+ HealthCheck.Run(ctx, backends): one goroutine per backend
+   every Interval: probe (TCP connect) ──► Fall failures in a row: down
+                                       └─► Rise successes in a row: up
+
+ ctx cancelled ──► listener + all sockets closed (context.AfterFunc), Serve waits for every goroutine
 ```
 
 ---
@@ -183,3 +190,135 @@ error without closing, which is useful when you want to keep the socket.
    returns the count; you only need a total at the end.)
 3. Run `strace -f -e trace=splice,pipe2 bin/tcpproxy ...` and find the
    pipe Go creates for `splice`. Is it reused between connections?
+
+---
+
+## Step 2b: several backends, balancing, health checks
+
+### Interfaces as strategies
+
+```go
+type Balancer interface {
+    Pick(candidates []*Backend) *Backend
+}
+```
+
+`RoundRobin` and `LeastConn` are two implementations. They are the
+Strategy pattern without any ceremony: no base class, no registration. A
+user of the package can write a third (consistent hashing on the client
+IP) and pass it in, and it satisfies the interface without importing
+anything new.
+
+Go style: **interfaces are small, and defined by the consumer.** `Proxy`
+needs exactly one method, so the interface has exactly one method. The
+standard library is full of these (`io.Reader`, `io.Writer`,
+`fmt.Stringer`, `sort.Interface`). C++ leans towards big abstract base
+classes; Rust traits are in between.
+
+| | C++ | Rust | Go |
+|---|---|---|---|
+| Strategy | abstract base class + `std::unique_ptr<Base>`, or a template parameter | `Box<dyn Balancer>` or a generic `B: Balancer` | an interface value: `Balancer` (a pair of type pointer + data pointer) |
+| Who declares "implements" | the class (`: public Base`) | the impl (`impl Balancer for RoundRobin`) | **nobody**: having the method is enough |
+| Zero-size strategy | empty class (EBO tricks) | unit struct `struct LeastConn;` | `struct{}` (`LeastConn{}`), no allocation |
+
+### Shared statistics: atomics, and why a `Backend` can't be copied
+
+`Backend.active` is incremented and decremented by every connection
+goroutine and read by `LeastConn` from all of them, so it's an
+`atomic.Int64`. The first time I wrote `func snapshot(b *Backend) Backend
+{ return *b }`, `go vet` refused:
+
+```text
+return copies lock value: tcpproxy.Backend contains sync/atomic.Bool contains sync/atomic.noCopy
+```
+
+Atomic types (and `sync.Mutex`, `sync.WaitGroup`, `sync.Once`) contain a
+zero-size `noCopy` marker that vet's *copylocks* check looks for. Copying
+one would give two independent counters, a silent bug. In Rust, `AtomicI64`
+isn't `Clone`, so that copy doesn't compile at all. In C++, `std::atomic`'s
+copy constructor is deleted. In Go, it's a vet warning, which `make`
+treats as an error.
+
+### Health checks: passive, active, and "panic mode"
+
+**Passive:** when a dial fails, `connect` marks the backend down
+(`CompareAndSwap(true, false)`, so only one goroutine logs it) and tries
+the next. Real traffic is the probe. A client only fails if **every**
+backend refuses.
+
+**Active:** `HealthCheck.Run` starts one goroutine per backend, each with
+a `time.Ticker`. HAProxy-style hysteresis: `Fall` (3) failures in a row
+take a backend down, `Rise` (2) successes bring it back. One lost probe
+doesn't flap a backend in and out of rotation.
+
+**Panic mode:** if **no** backend is healthy, `connect` tries all of them
+anyway, and a successful dial marks that backend healthy again. Health
+data can be stale (the proxy started before the backends, or no health
+checker is running at all), and refusing every client is the worst
+possible outcome. Envoy calls this the *panic threshold*.
+`TestPanicModeRecoversStaleHealth` checks it.
+
+Live demo: two `python3 -m http.server` backends, one killed and then
+restarted, with `-health-interval 200ms`:
+
+```text
+200 200 200 200              ← both backends up
+200 200 200 200              ← 9562 killed: still all 200 (passive check + retry)
+level=WARN msg="backend down" backend=127.0.0.1:9562 err="dial tcp 127.0.0.1:9562: connect: connection refused"
+level=INFO msg="backend up" backend=127.0.0.1:9562        ← restarted: 2 good probes later
+```
+
+### Testing time without waiting: `testing/synctest`
+
+The health checker runs on a ticker. A real-time test of "3 failures at
+1 s intervals, then 2 successes" takes 6 seconds and is flaky on a loaded
+CI machine. `testing/synctest` (Go 1.25) runs the test in a **bubble**
+with a **fake clock**:
+
+```go
+synctest.Test(t, func(t *testing.T) {
+    go hc.Run(ctx, []*Backend{b})
+    time.Sleep(time.Second) // returns instantly: virtual time jumps 1 s
+    synctest.Wait()         // until every goroutine in the bubble is blocked
+    if !b.Healthy() { ... }
+})
+```
+
+- Time inside the bubble only moves when **every** goroutine in it is
+  blocked, and then it jumps straight to the next timer. Sleeps, tickers,
+  `time.After` and `context.WithTimeout` all use the fake clock.
+- `synctest.Wait()` returns once all other goroutines are blocked: "the
+  checker has finished handling that tick".
+- Result: `TestHealthCheckRiseAndFall` checks 6 seconds of behaviour in
+  **0.00 s**, deterministically, and asserts that exactly 6 virtual
+  seconds passed.
+- It only works for code whose blocking is visible to the runtime
+  (channels, timers, mutexes). Real network I/O isn't, which is why the
+  probe is injected as a function field (`Probe`) and faked.
+
+In C++ and Rust you'd inject a clock interface everywhere (tokio has
+`time::pause()` for its own timers, the closest equivalent). In Go the
+standard `time` package itself becomes fake, without changing the code
+under test.
+
+### Other Go concepts here
+
+- **`flag.Func`**: a flag that may be repeated (`-backend a -backend b`).
+- **`sync.Once`** sets the default `Balancer` once, even if `Serve` runs
+  on several listeners at the same time. Writing `p.Balancer` from two
+  goroutines would be a data race.
+- **Reservoir sampling** in `LeastConn`: picks uniformly among tied
+  backends in one pass, using `math/rand/v2`, whose top-level functions
+  are safe for concurrent use.
+- **`if ups++; ups >= rise {`**: an `if` with an init statement; scoping
+  short statements to the condition is common Go.
+
+### Exercises (2b)
+
+4. Add a `ConsistentHash` balancer keyed on the client IP (use
+   `hash/maphash`). What happens to existing clients when a backend goes
+   down?
+5. Weighted round-robin: `-backend 10.0.0.1:80=3`. Look up "smooth
+   weighted round-robin" (nginx's algorithm).
+6. An HTTP health probe: `GET /healthz` must return 200. Test it with
+   `httptest.NewServer` (real network: you can't use `synctest` here. Why?).

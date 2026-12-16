@@ -1,8 +1,10 @@
-// Package tcpproxy is a layer-4 (TCP) proxy: it accepts connections and
-// relays bytes, unmodified, to a backend server.
+// Package tcpproxy is a layer-4 (TCP) load balancer: it accepts
+// connections and relays bytes, unmodified, to one of several backends.
 //
-//	client ──TCP──► tcpproxy ──TCP──► backend
-//	       ◄────────         ◄────────
+//	client ──TCP──► tcpproxy ──TCP──► backend 1
+//	       ◄────────    │    ◄────────
+//	                    ├────TCP────► backend 2   (chosen by a Balancer,
+//	                    └────TCP────► backend 3    only healthy ones)
 //
 // Each accepted connection gets one goroutine to set it up and two to copy
 // bytes (one per direction). Blocking code all the way down: the Go
@@ -16,18 +18,21 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
 
-// Proxy relays every accepted connection to Backend.
+// Proxy relays every accepted connection to one of Backends.
 //
-// The zero value is not usable (Backend is required), but every other
-// field has a sensible default.
+// Backends is required; every other field has a sensible default.
 type Proxy struct {
-	Backend     string        // "host:port"
+	Backends    []*Backend
+	Balancer    Balancer      // default &RoundRobin{}
 	DialTimeout time.Duration // default 5s
 	Logger      *slog.Logger  // default slog.Default()
+
+	initOnce sync.Once // sets the default Balancer exactly once, race-free
 }
 
 // Serve accepts connections on ln until ctx is cancelled, relaying each
@@ -35,6 +40,14 @@ type Proxy struct {
 // connection, waits for all connection goroutines to finish, and returns
 // nil. Any other Accept failure is returned.
 func (p *Proxy) Serve(ctx context.Context, ln net.Listener) error {
+	if len(p.Backends) == 0 {
+		return errors.New("tcpproxy: no backends")
+	}
+	p.initOnce.Do(func() {
+		if p.Balancer == nil {
+			p.Balancer = &RoundRobin{}
+		}
+	})
 	// context.AfterFunc (Go 1.21) runs the function in its own goroutine
 	// once ctx is done. Closing the listener is the only way to unblock
 	// Accept.
@@ -72,14 +85,15 @@ func (p *Proxy) handle(ctx context.Context, client net.Conn) {
 	log := p.logger().With("client", client.RemoteAddr().String())
 	start := time.Now()
 
-	// cmp.Or returns its first non-zero argument: a default value.
-	dialer := net.Dialer{Timeout: cmp.Or(p.DialTimeout, 5*time.Second)}
-	backend, err := dialer.DialContext(ctx, "tcp", p.Backend)
-	if err != nil {
-		log.Warn("backend unreachable", "backend", p.Backend, "err", err)
+	b, backend := p.connect(ctx, log)
+	if backend == nil {
+		log.Warn("no backend available")
 		return
 	}
 	defer backend.Close()
+	b.total.Add(1)
+	b.active.Add(1)
+	defer b.active.Add(-1)
 
 	// On shutdown, closing both sockets makes the blocked io.Copy calls
 	// return. That is how you "cancel" blocking I/O in Go.
@@ -90,8 +104,68 @@ func (p *Proxy) handle(ctx context.Context, client net.Conn) {
 	defer stop()
 
 	up, down := relay(client, backend)
-	log.Info("connection closed", "backend", p.Backend,
+	log.Info("connection closed", "backend", b.Addr,
 		"up", up, "down", down, "duration", time.Since(start).Round(time.Millisecond))
+}
+
+// connect picks a healthy backend and dials it. If the dial fails, the
+// backend is marked down (a *passive* health check: real traffic is the
+// probe) and the next one is tried, so a client only fails when every
+// backend does.
+//
+// If no backend is healthy, it tries the unhealthy ones anyway ("panic
+// mode", as Envoy calls it): health information may be stale, and
+// refusing every client is the worst outcome. A successful dial then
+// marks the backend healthy again.
+func (p *Proxy) connect(ctx context.Context, log *slog.Logger) (*Backend, net.Conn) {
+	// cmp.Or returns its first non-zero argument: a default value.
+	dialer := net.Dialer{Timeout: cmp.Or(p.DialTimeout, 5*time.Second)}
+	tried := make([]*Backend, 0, len(p.Backends))
+	for range p.Backends {
+		candidates := p.candidates(tried)
+		if len(candidates) == 0 {
+			return nil, nil
+		}
+		b := p.Balancer.Pick(candidates)
+		tried = append(tried, b)
+		conn, err := dialer.DialContext(ctx, "tcp", b.Addr)
+		if err == nil {
+			if b.healthy.CompareAndSwap(false, true) {
+				log.Info("backend up: dial succeeded", "backend", b.Addr)
+			}
+			return b, conn
+		}
+		if ctx.Err() != nil {
+			return nil, nil // shutting down, not the backend's fault
+		}
+		if b.healthy.CompareAndSwap(true, false) { // log once, not per client
+			log.Warn("backend down: dial failed", "backend", b.Addr, "err", err)
+		}
+	}
+	return nil, nil
+}
+
+// candidates returns the healthy backends not in tried, or, if no backend
+// at all is healthy, every backend not in tried.
+func (p *Proxy) candidates(tried []*Backend) []*Backend {
+	var healthy, rest []*Backend
+	anyHealthy := false
+	for _, b := range p.Backends {
+		h := b.Healthy()
+		anyHealthy = anyHealthy || h
+		if slices.Contains(tried, b) {
+			continue
+		}
+		if h {
+			healthy = append(healthy, b)
+		} else {
+			rest = append(rest, b)
+		}
+	}
+	if anyHealthy {
+		return healthy
+	}
+	return rest // panic mode
 }
 
 // relay copies a→b and b→a at the same time until both directions are
