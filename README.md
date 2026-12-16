@@ -12,6 +12,7 @@ the architecture, each step, the Go concepts, the design decisions, and a
 | 1 | [`01-dupfind`](01-dupfind) | concurrency | `io/fs`, errors as values, goroutines, channels, pipelines, worker pools, `context` |
 | 2 | [`02-tcpproxy`](02-tcpproxy) | networking | `net`, goroutine per connection over epoll, half-close, `splice` zero-copy, health checks, graceful drain, `net/http` admin API |
 | 3 | [`03-memlab`](03-memlab) | memory management | layout, escape analysis, allocation tests, slices, GC tuning (`GOGC`/`GOMEMLIMIT`), `sync.Pool`, weak pointers, arenas, `mmap` + `unsafe` |
+| 4 | [`04-supervisor`](04-supervisor) | processes and the OS | `os/exec`, pipes, wait statuses, signals, process groups, `Pdeathsig`, Linux namespaces (a mini container), PID 1 duties |
 
 Start with [docs/GO_VS_CPP_VS_RUST.md](docs/GO_VS_CPP_VS_RUST.md): the
 language-level comparison that every project builds on.
@@ -35,6 +36,7 @@ Makefile               check / test / race / bench / cover
 01-dupfind/            project 1: concurrent duplicate-file finder
 02-tcpproxy/           project 2: TCP load balancer
 03-memlab/             project 3: memory-management experiments
+04-supervisor/         project 4: process supervisor and mini container
 docs/                  cross-project docs
 ```
 

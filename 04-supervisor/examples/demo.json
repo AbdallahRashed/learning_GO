@@ -1,0 +1,23 @@
+{
+  "programs": [
+    {
+      "name": "ticker",
+      "command": ["sh", "-c", "for i in 1 2 3; do echo tick $i; sleep 0.3; done"],
+      "restart": "always",
+      "backoff_min": "500ms"
+    },
+    {
+      "name": "flaky",
+      "command": ["sh", "-c", "echo starting; echo something broke >&2; exit 1"],
+      "restart": "on-failure",
+      "max_restarts": 3,
+      "backoff_min": "200ms",
+      "backoff_max": "2s"
+    },
+    {
+      "name": "oneshot",
+      "command": ["date", "+%T"],
+      "restart": "never"
+    }
+  ]
+}
