@@ -1,6 +1,6 @@
 # Learning Go for systems programming
 
-Five projects, each built in small commits, for a C++ developer who has
+Four systems-programming projects, each built in small commits, for a C++ developer who has
 also learned Rust ([learning_rust](https://github.com/AbdallahRashed/learning_rust)).
 Every project folder has one `README.md` that explains the whole project:
 the architecture, each step, the Go concepts, the design decisions, and a
@@ -14,8 +14,11 @@ the architecture, each step, the Go concepts, the design decisions, and a
 | 3 | [`03-memlab`](03-memlab) | memory management | layout, escape analysis, allocation tests, slices, GC tuning (`GOGC`/`GOMEMLIMIT`), `sync.Pool`, weak pointers, arenas, `mmap` + `unsafe` |
 | 4 | [`04-supervisor`](04-supervisor) | processes and the OS | `os/exec`, pipes, wait statuses, signals, process groups, `Pdeathsig`, Linux namespaces (a mini container), PID 1 duties |
 
-Start with [docs/GO_VS_CPP_VS_RUST.md](docs/GO_VS_CPP_VS_RUST.md): the
-language-level comparison that every project builds on.
+**Start with [LEARNING_PLAN.md](LEARNING_PLAN.md)**: the order to study
+the steps in, what to read alongside each project, what to rebuild from
+memory, and self-check questions. Then read
+[docs/GO_VS_CPP_VS_RUST.md](docs/GO_VS_CPP_VS_RUST.md), the language-level
+comparison that every project builds on.
 
 ## Quick start
 
@@ -31,6 +34,7 @@ go test ./...       # just the tests
 ## Repository layout
 
 ```
+LEARNING_PLAN.md       how to follow the material, week by week
 go.mod                 one module for the whole repo
 Makefile               check / test / race / bench / cover
 01-dupfind/            project 1: concurrent duplicate-file finder
