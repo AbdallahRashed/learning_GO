@@ -8,6 +8,7 @@ channels, worker pools and cancellation.
 ```sh
 go run ./01-dupfind/cmd/dupfind -min-size 4096 ~/some/dir
 go run ./01-dupfind/cmd/dupfind -json . | jq '.[0]'
+go run ./01-dupfind/cmd/dupfind -progress -timeout 30s /    # Ctrl-C stops it within milliseconds
 ```
 
 ```text
@@ -26,6 +27,7 @@ deleting one frees nothing. Fixing that is exercise 2.)
 |------|--------|--------------|
 | 1a | sequential | packages, `io/fs`, error values, maps/slices, table tests, testable `main` |
 | 1b | pipeline | goroutines, channels, ownership by goroutine, worker pool with generics, `sync.WaitGroup`, the race detector, benchmarks |
+| 1c | cancellation | `context`, `select`, Ctrl-C with `signal.NotifyContext`, goroutine leaks, atomics, tickers, `sync.Pool` |
 
 ## Architecture
 
@@ -33,7 +35,7 @@ deleting one frees nothing. Fixing that is exercise 2.)
  cmd/dupfind/main.go     flags, output, exit codes (thin; run() is testable)
         │
         ▼
- dupfind.Find(fsys fs.FS, Options) (*Result, error)
+ dupfind.Find(ctx context.Context, fsys fs.FS, Options) (*Result, error)
         │
         │  walker goroutine                     Find's goroutine (sole owner of the maps)
         │  fs.WalkDir ──► chan walkItem (64) ──► map[size][]file
@@ -359,3 +361,172 @@ The real tree (`learning_rust/target`, warm cache):
    channel as soon as they're ready, out of order. What does the caller
    need to restore order?
 6. Run `go test -race` on exercise 5 before trusting it.
+
+---
+
+## Step 1c: cancellation, progress and buffer reuse
+
+A tool that scans a disk must stop **promptly** on Ctrl-C or a timeout,
+and must not leave goroutines behind. In a library (or a server, where a
+"scan" is one request among thousands) a leaked goroutine is a memory leak
+that never ends.
+
+### `context.Context`
+
+```go
+func Find(ctx context.Context, fsys fs.FS, opts Options) (*Result, error)
+```
+
+A `Context` carries a **cancellation signal** (and optionally a deadline)
+down the call tree. By convention it's the first parameter of anything
+that blocks or takes time. You never store it in a struct.
+
+```go
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+ctx, cancel := context.WithTimeout(ctx, 30*time.Second)  // a child: cancelled by either
+defer cancel()                                            // always: releases the timer
+```
+
+- `ctx.Done()` is a channel that is **closed** when the context is
+  cancelled. A closed channel is always ready to receive, so every
+  goroutine waiting on it wakes up: closing is a broadcast.
+- `ctx.Err()` then says why: `context.Canceled` or
+  `context.DeadlineExceeded`. Find wraps it (`fmt.Errorf("walk: %w",
+  ...)`), and the CLI uses `errors.Is` to pick the exit code (130 for
+  Ctrl-C, 1 for a timeout).
+- Cancellation is **cooperative**: nothing is killed. Each piece of code
+  checks the context at its blocking points:
+
+| Where | How it notices |
+|-------|----------------|
+| Walker, sending an entry | `select { case items <- it: ... case <-ctx.Done(): return ctx.Err() }`. Returning an error from the `WalkDir` callback stops the walk |
+| Find, receiving entries | `select` over `items` and `ctx.Done()` |
+| Worker pool, handing out jobs | `select` over `jobs <- i` and `ctx.Done()`; `break feed` (a labelled break: plain `break` only leaves the `select`) |
+| Hashing a 64 MiB file | `ctxReader.Read` checks `ctx.Err()` before every 64 KiB read |
+
+It's the same idea as C++20's `std::stop_token` and Rust's
+`CancellationToken`. In async Rust you can also cancel by *dropping* a
+future; Go has no equivalent, since a goroutine can't be stopped from the
+outside.
+
+### `select`
+
+`select` waits on several channel operations and runs the first one that
+can proceed (picking randomly if several can). With a `default:` case it
+never blocks. It's the core of almost every concurrent Go program: "send
+this, unless we're shutting down"; "wait for a result, or a timeout".
+
+### Goroutine leaks, and how the test finds them
+
+**Experiment:** go back to a plain `items <- it` in the walker (no
+`select`) and drop the `defer walker.Wait()`. When Find returns early on
+Ctrl-C, nobody reads `items` any more, so the walker blocks on its next
+send **forever**:
+
+```text
+--- FAIL: TestCancellation/during_walk (1.03s)
+    cancel_test.go:82: 1 goroutines leaked:
+        goroutine 25 [chan send]:
+        github.com/AbdallahRashed/learning_GO/01-dupfind.Find.func1.1(...)
+```
+
+`noLeaks` compares `runtime.NumGoroutine()` with the count before the
+call, and on failure dumps every stack with `runtime.Stack(buf, true)`.
+The GC **does not collect blocked goroutines**: a goroutine stuck on a
+channel nobody else references stays in memory, with its stack, until the
+process exits.
+
+The rule Find follows: **every goroutine you start has a defined way to
+stop, and the function that started it waits for it** (`defer
+walker.Wait()`, `wg.Wait()` in `mapParallel`). This is *structured
+concurrency*, which Rust's `thread::scope` and C++'s `std::jthread`
+enforce. In Go it's a discipline, and the leak test checks it.
+
+`TestCancellation` cancels at four exact points (via `cancelFS`, which
+calls `cancel()` on the Nth `Open` of a given path): during the walk,
+during the prefix stage, before a 64 MiB file is read in full, and never.
+Each case checks `errors.Is(err, context.Canceled)`, that no goroutine
+leaked, and that less than 1 MiB was read after cancelling.
+
+On the real binary:
+
+```text
+$ dupfind -progress /home/arashed/swrepo     # then Ctrl-C after 0.6 s
+dupfind: interrupted                          # exit 130, 2 ms after SIGINT
+```
+
+### Progress: atomics and a ticker
+
+```go
+type Progress struct {
+    FilesSeen   atomic.Int64
+    BytesHashed atomic.Int64
+}
+```
+
+The walker and every worker `Add` to these counters, while a display
+goroutine `Load`s them every 200 ms from a `time.Ticker`. `atomic.Int64`
+is a type with methods (Go 1.19), so you can't access it non-atomically
+by mistake, like `std::atomic<int64_t>` and Rust's `AtomicI64`. Atomics in
+Go are always sequentially consistent: there's no memory-order parameter.
+
+`startProgress` returns a `stop` function that closes a `done` channel
+(`chan struct{}`, which carries no data) **and waits** for the goroutine.
+The first version used `defer stop()`, and the progress line was cleared
+*after* "interrupted" was printed. Now `stop()` is called right after
+Find returns.
+
+### `sync.Pool`, and an `io.CopyBuffer` surprise
+
+Each hash used `io.Copy`, which allocates a fresh 32 KiB buffer per file.
+A `sync.Pool` keeps freed buffers for reuse:
+
+```go
+var bufPool = sync.Pool{New: func() any { b := make([]byte, 64<<10); return &b }}
+
+buf := bufPool.Get().(*[]byte)
+defer bufPool.Put(buf)
+io.CopyBuffer(h, r, *buf)
+```
+
+- The pool stores `*[]byte`, not `[]byte`. Converting a slice to `any`
+  allocates a copy of its 3-word header on every `Put` (staticcheck
+  SA6002).
+- The GC may **empty the pool** at any time, so it's a cache, not an
+  allocator. Project 3 looks at it more closely.
+
+| `go test -bench Find -benchmem` | B/op | 16 workers |
+|---------------------------------|------|------------|
+| 1b: `io.Copy` per file | 7.8 MB | 12.0 ms |
+| 1c: pooled buffer + `ctxReader` | **0.48 MB** | **9.7 ms** (less GC work) |
+| 1c with the bare `*os.File` passed to `io.CopyBuffer` | 7.0 MB | 11.1 ms |
+
+The last row is the surprise. With the bare file, **the pooled buffer is
+ignored**. `io.CopyBuffer` first checks whether the source implements
+`io.WriterTo` (an optional interface again, see 1b). `*os.File` does,
+since Go 1.22, to use `sendfile`/`splice` when writing to sockets. For a
+hash it falls back to `io.Copy`, which allocates its own buffer.
+`ctxReader` only has `Read`, so it hides `WriteTo` and our buffer is
+used. You only find this out by measuring.
+
+### C++ vs Rust vs Go
+
+| | C++ | Rust | Go |
+|---|---|---|---|
+| Cancellation | `std::stop_token` / `jthread` (C++20) | `CancellationToken`, or drop the future (async) | `context.Context`, by convention the first parameter |
+| Wait on several events | `poll`/`epoll`, condition variables | `tokio::select!`, `crossbeam::select!` | `select` (a language statement) |
+| Ctrl-C | `sigaction` + a flag, async-signal-safety rules | `tokio::signal::ctrl_c`, `ctrlc` crate | `signal.NotifyContext`: the signal becomes a cancelled context |
+| Leaked thread or task | `std::thread` destructor calls `terminate` if not joined | `JoinHandle` drop detaches; scoped threads can't leak | silently leaked; detect with a test like `noLeaks` (or `go.uber.org/goleak`) |
+| Atomics | `std::atomic<T>` + memory orders | `AtomicI64` + `Ordering` | `atomic.Int64`, always sequentially consistent |
+| Buffer reuse | custom allocators, `pmr` | `Vec::clear()` + reuse, object pools | `sync.Pool` (GC-aware, may be emptied) |
+
+### Exercises (1c)
+
+7. Add `-max-groups N`: stop the scan (cancel internally with
+   `context.WithCancelCause`) once N groups are certain. Which stage can
+   know that?
+8. Make the second Ctrl-C print the partial progress before exiting.
+   (Hint: don't call `stop()` from `NotifyContext` until the first
+   cancellation, then `signal.Notify` on a channel.)
+9. Replace `noLeaks` with `go.uber.org/goleak` (`go get`) and compare the
+   output. Then remove it again: the module stays dependency-free.

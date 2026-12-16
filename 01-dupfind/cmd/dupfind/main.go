@@ -1,17 +1,23 @@
 // Command dupfind lists files with identical contents.
 //
-//	dupfind [-min-size BYTES] [-json] [-workers N] [DIR]
+//	dupfind [-min-size BYTES] [-json] [-workers N] [-timeout D] [-progress] [DIR]
 //
 // Exit status: 0 on success, 1 if some files couldn't be read (results
-// are still printed), 2 on bad usage.
+// are still printed), 2 on bad usage, 130 when interrupted (Ctrl-C).
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
 
 	"github.com/AbdallahRashed/learning_GO/01-dupfind"
 )
@@ -20,15 +26,24 @@ func main() {
 	// All the logic is in run, which takes its inputs and outputs as
 	// parameters, so tests can call it directly. main only wires it to the
 	// real process.
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	//
+	// NotifyContext returns a context that is cancelled on the first
+	// SIGINT (Ctrl-C) or SIGTERM. stop() restores the default behaviour,
+	// so a second Ctrl-C kills the process immediately.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code) // os.Exit skips deferred calls, hence the explicit stop()
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fl := flag.NewFlagSet("dupfind", flag.ContinueOnError)
 	fl.SetOutput(stderr)
 	minSize := fl.Int64("min-size", 1, "ignore files smaller than `BYTES`")
 	asJSON := fl.Bool("json", false, "print groups as JSON")
 	workers := fl.Int("workers", 0, "hashing goroutines (0 = one per CPU)")
+	timeout := fl.Duration("timeout", 0, "give up after `DURATION` (e.g. 30s; 0 = never)")
+	showProgress := fl.Bool("progress", false, "show live progress on stderr")
 	fl.Usage = func() {
 		fmt.Fprintln(stderr, "usage: dupfind [flags] [DIR]")
 		fl.PrintDefaults()
@@ -49,8 +64,27 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	res, err := dupfind.Find(os.DirFS(root), dupfind.Options{MinSize: *minSize, Workers: *workers})
-	if err != nil {
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, *timeout) // a child context
+		defer cancel()                                   // always release its timer
+	}
+	opts := dupfind.Options{MinSize: *minSize, Workers: *workers, Progress: new(dupfind.Progress)}
+	stopProgress := func() {}
+	if *showProgress {
+		stopProgress = startProgress(stderr, opts.Progress, 200*time.Millisecond)
+	}
+
+	res, err := dupfind.Find(ctx, os.DirFS(root), opts)
+	stopProgress() // not deferred: the line must be cleared before we print
+	switch {
+	case errors.Is(err, context.Canceled):
+		fmt.Fprintln(stderr, "dupfind: interrupted")
+		return 130 // the shell convention: 128 + SIGINT(2)
+	case errors.Is(err, context.DeadlineExceeded):
+		fmt.Fprintf(stderr, "dupfind: gave up after %v\n", *timeout)
+		return 1
+	case err != nil:
 		fmt.Fprintln(stderr, "dupfind:", err)
 		return 1
 	}
@@ -101,4 +135,29 @@ func formatBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// startProgress prints the counters every interval until the returned
+// function is called. That function waits for the printing goroutine to
+// finish, so nothing is written to w after it returns.
+func startProgress(w io.Writer, p *dupfind.Progress, interval time.Duration) (stop func()) {
+	done := make(chan struct{}) // carries no data: closing it is the signal
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				fmt.Fprintf(w, "\r%d files, %s hashed ", p.FilesSeen.Load(), formatBytes(p.BytesHashed.Load()))
+			case <-done:
+				fmt.Fprint(w, "\r\033[K") // clear the progress line
+				return
+			}
+		}
+	})
+	return func() {
+		close(done)
+		wg.Wait()
+	}
 }

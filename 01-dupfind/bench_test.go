@@ -1,6 +1,7 @@
 package dupfind
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -39,7 +40,7 @@ func BenchmarkFind(b *testing.B) {
 		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
 			b.SetBytes(200 * (512 << 10)) // report MB/s
 			for b.Loop() {                // Go 1.24: replaces for i := 0; i < b.N; i++
-				res, err := Find(fsys, Options{Workers: workers})
+				res, err := Find(context.Background(), fsys, Options{Workers: workers})
 				if err != nil || len(res.Groups) != 100 {
 					b.Fatalf("err %v, %d groups", err, len(res.Groups))
 				}

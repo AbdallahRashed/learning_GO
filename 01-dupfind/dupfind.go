@@ -6,11 +6,13 @@
 //
 // Files of a size nobody else has can't be duplicates, so most files are
 // never read at all; files that differ early are never read in full.
-// The hashing stages run on a pool of goroutines.
+// The hashing stages run on a pool of goroutines. Every stage stops
+// promptly when the context is cancelled.
 package dupfind
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -19,6 +21,8 @@ import (
 	"maps"
 	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 )
 
 // PrefixSize is how much of each candidate is hashed in the cheap stage.
@@ -32,6 +36,17 @@ type Options struct {
 	// Workers is the number of goroutines hashing files at the same time.
 	// 0 means runtime.GOMAXPROCS(0), the number of CPUs Go will use.
 	Workers int
+	// Progress, if not nil, is updated live while the scan runs, so
+	// another goroutine can display it.
+	Progress *Progress
+}
+
+// Progress counters, safe to read from any goroutine while a scan runs.
+// atomic.Int64 has methods Load/Add; its zero value is 0, so a
+// Progress{} is ready to use.
+type Progress struct {
+	FilesSeen   atomic.Int64
+	BytesHashed atomic.Int64
 }
 
 // Group is a set of files with identical contents.
@@ -68,14 +83,23 @@ type walkItem struct {
 
 // Find scans every regular file in fsys. Symbolic links are not followed.
 //
+// If ctx is cancelled or times out, Find stops as soon as possible and
+// returns an error wrapping ctx.Err(): check it with
+// errors.Is(err, context.Canceled) or context.DeadlineExceeded. No
+// goroutine started by Find outlives it.
+//
 // fsys is an interface, so the same code scans a real directory
 // (os.DirFS("/some/dir")), an in-memory tree in tests (fstest.MapFS), a
 // zip file (zip.Reader), or an embedded one (embed.FS).
-func Find(fsys fs.FS, opts Options) (*Result, error) {
+func Find(ctx context.Context, fsys fs.FS, opts Options) (*Result, error) {
 	minSize := max(opts.MinSize, 1)
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
+	}
+	progress := opts.Progress
+	if progress == nil {
+		progress = new(Progress) // counters nobody reads: simpler than nil checks
 	}
 	res := &Result{}
 
@@ -83,36 +107,55 @@ func Find(fsys fs.FS, opts Options) (*Result, error) {
 	// is the only one touching bySize and res. No locks needed: the map
 	// has a single owner, and the channel hands it the data.
 	items := make(chan walkItem, 64)
-	walkErr := make(chan error, 1)
-	go func() {
-		defer close(items) // the sender closes; that ends the range below
+	walkErr := make(chan error, 1) // buffered: the walker never blocks on it
+	var walker sync.WaitGroup
+	defer walker.Wait() // runs last: even on cancel, never leave it behind
+	walker.Go(func() {
+		defer close(items) // the sender closes; that ends the receive loop
+		// send never blocks forever: if Find stopped receiving because ctx
+		// was cancelled, ctx.Done() is ready and the walk aborts.
+		send := func(it walkItem) error {
+			select {
+			case items <- it:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		walkErr <- fs.WalkDir(fsys, ".", func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
-				items <- walkItem{err: err} // unreadable directory: report, keep walking
-				return nil
+				return send(walkItem{err: err}) // unreadable directory: report, keep walking
 			}
 			if !d.Type().IsRegular() { // directories, symlinks, devices, sockets...
 				return nil
 			}
 			info, err := d.Info()
 			if err != nil {
-				items <- walkItem{err: err}
-				return nil
+				return send(walkItem{err: err})
 			}
-			items <- walkItem{file: file{path, info.Size()}}
-			return nil
+			progress.FilesSeen.Add(1)
+			return send(walkItem{file: file{path, info.Size()}})
 		})
-	}()
+	})
 
 	bySize := make(map[int64][]file)
-	for it := range items {
-		if it.err != nil {
-			res.Errors = append(res.Errors, it.err)
-			continue
-		}
-		res.FilesScanned++
-		if it.size >= minSize {
-			bySize[it.size] = append(bySize[it.size], it.file)
+receive:
+	for {
+		select {
+		case it, ok := <-items:
+			if !ok {
+				break receive // closed: the walk is over
+			}
+			if it.err != nil {
+				res.Errors = append(res.Errors, it.err)
+				continue
+			}
+			res.FilesScanned++
+			if it.size >= minSize {
+				bySize[it.size] = append(bySize[it.size], it.file)
+			}
+		case <-ctx.Done():
+			return nil, fmt.Errorf("walk: %w", ctx.Err())
 		}
 	}
 	if err := <-walkErr; err != nil {
@@ -126,7 +169,11 @@ func Find(fsys fs.FS, opts Options) (*Result, error) {
 			candidates = append(candidates, bySize[size])
 		}
 	}
-	prefixGroups := res.hashAndRegroup(fsys, workers, candidates, PrefixSize)
+	h := hasher{fsys: fsys, workers: workers, progress: progress}
+	prefixGroups, err := h.hashAndRegroup(ctx, res, candidates, PrefixSize)
+	if err != nil {
+		return nil, err
+	}
 
 	// Stage 3: files longer than the prefix need a full hash. For shorter
 	// ones the prefix hash already covered the whole file.
@@ -138,7 +185,11 @@ func Find(fsys fs.FS, opts Options) (*Result, error) {
 			needFull = append(needFull, g.files)
 		}
 	}
-	for _, g := range res.hashAndRegroup(fsys, workers, needFull, -1) {
+	fullGroups, err := h.hashAndRegroup(ctx, res, needFull, -1)
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range fullGroups {
 		res.Groups = append(res.Groups, g.toGroup())
 	}
 
@@ -166,18 +217,28 @@ func (h hashed) toGroup() Group {
 	return g
 }
 
+// hasher holds what every hashing stage needs.
+type hasher struct {
+	fsys     fs.FS
+	workers  int
+	progress *Progress
+}
+
 // hashAndRegroup hashes every file of every group in parallel (limit
 // bytes each, -1 for all), then splits each group by hash, keeping only
 // sub-groups that still have 2 or more files. Runs on the caller's
 // goroutine except for the hashing itself, so it may update res.
-func (res *Result) hashAndRegroup(fsys fs.FS, workers int, groups [][]file, limit int64) []hashed {
+func (h hasher) hashAndRegroup(ctx context.Context, res *Result, groups [][]file, limit int64) ([]hashed, error) {
 	var all []file
 	for _, g := range groups {
 		all = append(all, g...)
 	}
-	sums := mapParallel(all, workers, func(f file) hashResult {
-		return hashFile(fsys, f.path, limit)
+	sums, err := mapParallel(ctx, all, h.workers, func(ctx context.Context, f file) hashResult {
+		return hashFile(ctx, h.fsys, f.path, limit, h.progress)
 	})
+	if err != nil {
+		return nil, fmt.Errorf("hash: %w", err)
+	}
 
 	var out []hashed
 	i := 0
@@ -199,7 +260,7 @@ func (res *Result) hashAndRegroup(fsys fs.FS, workers int, groups [][]file, limi
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 type hashResult struct {
@@ -208,23 +269,56 @@ type hashResult struct {
 	err error
 }
 
+// bufPool recycles copy buffers between hashFile calls. A *[]byte, not a
+// []byte: putting a slice into an `any` would allocate a copy of its
+// header every time (staticcheck SA6002).
+var bufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64<<10)
+		return &b
+	},
+}
+
 // hashFile returns the hex SHA-256 of the first limit bytes of a file
 // (all of it if limit < 0).
-func hashFile(fsys fs.FS, path string, limit int64) hashResult {
+func hashFile(ctx context.Context, fsys fs.FS, path string, limit int64, progress *Progress) hashResult {
 	f, err := fsys.Open(path)
 	if err != nil {
 		return hashResult{err: err} // already "open <path>: <reason>"
 	}
 	defer f.Close() // runs when hashFile returns, on every path
 
-	var r io.Reader = f
+	var r io.Reader = &ctxReader{ctx: ctx, r: f, progress: progress}
 	if limit >= 0 {
-		r = io.LimitReader(f, limit)
+		r = io.LimitReader(r, limit)
 	}
+	buf := bufPool.Get().(*[]byte) // type assertion: Get returns `any`
+	defer bufPool.Put(buf)
 	h := sha256.New()
-	n, err := io.Copy(h, r)
+	n, err := io.CopyBuffer(h, r, *buf)
 	if err != nil {
 		return hashResult{n: n, err: fmt.Errorf("read %s: %w", path, err)}
 	}
 	return hashResult{sum: hex.EncodeToString(h.Sum(nil)), n: n}
+}
+
+// ctxReader checks for cancellation before every read, so a scan of a
+// 10 GB file stops within one buffer (64 KiB) of Ctrl-C. It also counts
+// progress.
+//
+// It hides the *os.File's WriteTo method on purpose, see the README:
+// otherwise io.CopyBuffer would ignore our pooled buffer.
+type ctxReader struct {
+	ctx      context.Context
+	r        io.Reader
+	progress *Progress
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := c.r.Read(p)
+	c.progress.BytesHashed.Add(int64(n))
+	return n, err
 }

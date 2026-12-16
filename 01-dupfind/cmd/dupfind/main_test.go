@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -29,7 +30,7 @@ func TestRun(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{dir}, &stdout, &stderr); code != 0 {
+	if code := run(context.Background(), []string{dir}, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d, stderr: %s", code, &stderr)
 	}
 	if want := "2 copies of 10 B (10 B wasted"; !strings.Contains(stdout.String(), want) {
@@ -37,7 +38,7 @@ func TestRun(t *testing.T) {
 	}
 
 	stdout.Reset()
-	if code := run([]string{"-json", dir}, &stdout, &stderr); code != 0 {
+	if code := run(context.Background(), []string{"-json", dir}, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
 	var groups []struct {
@@ -55,8 +56,23 @@ func TestRun(t *testing.T) {
 func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{{"-nope"}, {"a", "b"}, {"/does/not/exist"}} {
 		var out, errOut bytes.Buffer
-		if code := run(args, &out, &errOut); code != 2 {
+		if code := run(context.Background(), args, &out, &errOut); code != 2 {
 			t.Errorf("run(%q) = %d, want 2", args, code)
 		}
+	}
+}
+
+func TestInterruptedAndTimeout(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // as if Ctrl-C arrived before the scan started
+	var out, errOut bytes.Buffer
+	if code := run(ctx, []string{dir}, &out, &errOut); code != 130 {
+		t.Errorf("cancelled: exit %d, want 130 (stderr %q)", code, &errOut)
+	}
+	errOut.Reset()
+	if code := run(context.Background(), []string{"-timeout", "1ns", dir}, &out, &errOut); code != 1 ||
+		!strings.Contains(errOut.String(), "gave up after 1ns") {
+		t.Errorf("timeout: exit %d, stderr %q", code, &errOut)
 	}
 }

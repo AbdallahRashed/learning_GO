@@ -2,6 +2,7 @@ package dupfind
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -64,7 +65,7 @@ func TestFind(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			res, err := Find(tt.fsys, tt.opts)
+			res, err := Find(context.Background(), tt.fsys, tt.opts)
 			if err != nil {
 				t.Fatalf("Find: %v", err)
 			}
@@ -100,7 +101,7 @@ func equalGroups(a, b [][]string) bool {
 }
 
 func TestGroupFields(t *testing.T) {
-	res, err := Find(fstest.MapFS{"a": content("abc"), "b": content("abc")}, Options{})
+	res, err := Find(context.Background(), fstest.MapFS{"a": content("abc"), "b": content("abc")}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +137,7 @@ func TestUnreadableFileIsReportedAndSkipped(t *testing.T) {
 		FS:   fstest.MapFS{"a": content("same"), "b": content("same"), "c": content("same")},
 		fail: "b",
 	}
-	res, err := Find(fsys, Options{})
+	res, err := Find(context.Background(), fsys, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +184,7 @@ func TestRealDirectory(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(filepath.Join(dir, "locked"), 0o755) }) // so TempDir can delete it
 
-	res, err := Find(os.DirFS(dir), Options{})
+	res, err := Find(context.Background(), os.DirFS(dir), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +242,7 @@ func TestFilesThatDifferEarlyAreNeverReadInFull(t *testing.T) {
 		"a": {Data: a}, "b": {Data: b}, "c": {Data: c}, "a-copy": {Data: bytes.Clone(a)},
 	}, read: read}
 
-	res, err := Find(fsys, Options{})
+	res, err := Find(context.Background(), fsys, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +273,7 @@ func TestResultsDoNotDependOnWorkers(t *testing.T) {
 		fsys[fmt.Sprintf("dir%d/f%03d", i%7, i)] = &fstest.MapFile{Data: data}
 	}
 
-	want, err := Find(fsys, Options{Workers: 1})
+	want, err := Find(context.Background(), fsys, Options{Workers: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +281,7 @@ func TestResultsDoNotDependOnWorkers(t *testing.T) {
 		t.Fatal("test tree has no duplicates")
 	}
 	for _, workers := range []int{2, 7, 64} {
-		got, err := Find(fsys, Options{Workers: workers})
+		got, err := Find(context.Background(), fsys, Options{Workers: workers})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -295,13 +296,13 @@ func TestMapParallelKeepsOrder(t *testing.T) {
 	for i := range in {
 		in[i] = i
 	}
-	out := mapParallel(in, 8, func(x int) int { return x * x })
+	out, _ := mapParallel(context.Background(), in, 8, func(_ context.Context, x int) int { return x * x })
 	for i, v := range out {
 		if v != i*i {
 			t.Fatalf("out[%d] = %d", i, v)
 		}
 	}
-	if got := mapParallel([]int{}, 8, func(x int) int { return x }); len(got) != 0 {
+	if got, _ := mapParallel(context.Background(), []int{}, 8, func(_ context.Context, x int) int { return x }); len(got) != 0 {
 		t.Errorf("empty input gave %v", got)
 	}
 }
