@@ -6,6 +6,10 @@
 //	  ├─ go manage(program 2)
 //	  └─ ...
 //	each running child: stdout/stderr pipes ─► goroutine per pipe ─► "[name] line" ─► Output
+//
+// Each program runs in its own process group, so stopping it also stops
+// everything it started: SIGTERM to the group, then SIGKILL after
+// StopTimeout.
 package supervisor
 
 import (
@@ -16,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -42,6 +47,9 @@ type Program struct {
 	// It resets once the program has stayed up for BackoffMax.
 	BackoffMin Duration `json:"backoff_min"` // default 100ms
 	BackoffMax Duration `json:"backoff_max"` // default 10s
+	// StopTimeout is how long a program gets to exit after SIGTERM before
+	// it (and its process group) is sent SIGKILL. Default 5s.
+	StopTimeout Duration `json:"stop_timeout"`
 }
 
 // ExitStatus describes how one run of a program ended.
@@ -98,7 +106,9 @@ type Supervisor struct {
 	Logger  *slog.Logger
 	OnEvent func(Event) // optional; called from the managing goroutines
 
-	outMu sync.Mutex // serialises writes to Output
+	outMu   sync.Mutex // serialises writes to Output
+	mu      sync.Mutex
+	running map[string]int // program name -> process group ID, while running
 }
 
 // Run starts every program and supervises them until ctx is cancelled
@@ -164,33 +174,136 @@ func shouldRestart(policy RestartPolicy, st ExitStatus) bool {
 	}
 }
 
-// runOnce starts the program, streams its output, and waits for it.
+// runOnce starts the program in its own process group, streams its
+// output, and waits for it.
+//
+//	ctx cancelled ──► SIGTERM to the group ── StopTimeout ──► SIGKILL to the group
+//	main process exits by itself ──► leftovers in its group get the same treatment
 func (s *Supervisor) runOnce(ctx context.Context, p Program) ExitStatus {
-	// CommandContext kills the child (SIGKILL) when ctx is cancelled.
-	// Step 4b replaces that with a graceful SIGTERM first.
-	cmd := exec.CommandContext(ctx, p.Command[0], p.Command[1:]...)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return s.exited(p, ExitStatus{Code: -1, Err: err})
+	timeout := cmp.Or(time.Duration(p.StopTimeout), 5*time.Second)
+	cmd := exec.Command(p.Command[0], p.Command[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		// A new process group whose ID is the child's PID: kill(-pgid, sig)
+		// then reaches the child and everything it starts, unless one of
+		// them deliberately creates its own group (daemons do).
+		Setpgid: true,
+		// Linux: if the supervisor dies (even by SIGKILL), the kernel sends
+		// SIGKILL to the child. No orphans when the supervisor crashes.
+		Pdeathsig: syscall.SIGKILL,
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return s.exited(p, ExitStatus{Code: -1, Err: err})
-	}
-	if err := cmd.Start(); err != nil { // fork + exec; e.g. "executable file not found in $PATH"
-		return s.exited(p, ExitStatus{Code: -1, Err: err})
-	}
-	s.event(Event{Program: p.Name, Kind: Started, PID: cmd.Process.Pid})
-	s.logger().Info("started", "program", p.Name, "pid", cmd.Process.Pid)
 
-	// Read both pipes until EOF *before* calling Wait: Wait closes the
-	// pipes, and unread output would be lost (os/exec documents this).
+	// Our own pipes rather than cmd.StdoutPipe(): we keep the read ends,
+	// so cmd.Wait can run concurrently with reading (StdoutPipe's ends
+	// are closed by Wait, see step 4a).
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return s.exited(p, ExitStatus{Code: -1, Err: err})
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		stdoutR.Close()
+		stdoutW.Close()
+		return s.exited(p, ExitStatus{Code: -1, Err: err})
+	}
+	cmd.Stdout, cmd.Stderr = stdoutW, stderrW // *os.File: passed to the child as fds 1 and 2
+	err = cmd.Start()
+	// The child has its own copies of the write ends now. Ours must be
+	// closed, or the readers would never see EOF.
+	stdoutW.Close()
+	stderrW.Close()
+	if err != nil {
+		stdoutR.Close()
+		stderrR.Close()
+		return s.exited(p, ExitStatus{Code: -1, Err: err})
+	}
+	pgid := cmd.Process.Pid
+	s.setRunning(p.Name, pgid)
+	defer s.setRunning(p.Name, 0)
+	s.event(Event{Program: p.Name, Kind: Started, PID: pgid})
+	s.logger().Info("started", "program", p.Name, "pid", pgid)
+
+	// Readers finish when every process holding the write ends (the child
+	// and anything it started that inherited them) has exited.
 	var readers sync.WaitGroup
-	readers.Go(func() { s.copyLines(p.Name, stdout) })
-	readers.Go(func() { s.copyLines(p.Name, stderr) })
-	readers.Wait()
+	readers.Go(func() { s.copyLines(p.Name, stdoutR); stdoutR.Close() })
+	readers.Go(func() { s.copyLines(p.Name, stderrR); stderrR.Close() })
+	pipesClosed := make(chan struct{})
+	go func() { readers.Wait(); close(pipesClosed) }()
 
-	return s.exited(p, statusOf(cmd.Wait()))
+	exited := make(chan struct{})
+	var waitErr error
+	go func() { waitErr = cmd.Wait(); close(exited) }()
+
+	select {
+	case <-exited: // the main process ended by itself
+	case <-ctx.Done(): // shutdown
+		s.stopGroup(p.Name, pgid, timeout, exited)
+		<-exited
+	}
+	// The main process is gone. Anything left in its group (a background
+	// job holding our pipes, say) would keep the readers blocked forever
+	// and become an orphan: stop it too, like systemd's KillMode=control-group.
+	if groupAlive(pgid) {
+		s.logger().Warn("stopping leftover processes", "program", p.Name, "pgid", pgid)
+		s.stopGroup(p.Name, pgid, timeout, pipesClosed)
+	}
+	<-pipesClosed
+	return s.exited(p, statusOf(waitErr))
+}
+
+// stopGroup sends SIGTERM to the process group, and SIGKILL if done isn't
+// closed within timeout.
+//
+// About PID reuse: the group ID is the leader's PID, and Linux never
+// hands out a PID that is still in use as a process group ID, so while
+// any member is alive the signal can't hit an unrelated process.
+func (s *Supervisor) stopGroup(name string, pgid int, timeout time.Duration, done <-chan struct{}) {
+	syscall.Kill(-pgid, syscall.SIGTERM) // negative PID: the whole group
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		s.logger().Warn("did not stop in time, sending SIGKILL", "program", name, "timeout", timeout)
+		syscall.Kill(-pgid, syscall.SIGKILL)
+	}
+}
+
+// groupAlive reports whether any process is left in the group. Signal 0
+// checks for existence and permission without sending anything.
+func groupAlive(pgid int) bool {
+	return syscall.Kill(-pgid, 0) == nil
+}
+
+// Signal sends sig to the main process of every running program (for
+// example SIGHUP, which many daemons take as "reload your config").
+//
+// Only the main process, not its group: the first version signalled the
+// group, and a forwarded SIGHUP killed every helper process that had no
+// handler for it (shells' `sleep` children, say). The main process decides
+// what to pass on, the same choice as systemd's ExecReload. Stopping is
+// different: that must reach the whole group (stopGroup).
+func (s *Supervisor) Signal(sig syscall.Signal) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name, pid := range s.running { // the group ID is the main process's PID
+		if err := syscall.Kill(pid, sig); err != nil {
+			s.logger().Warn("signal failed", "program", name, "signal", sig, "err", err)
+		}
+	}
+}
+
+func (s *Supervisor) setRunning(name string, pgid int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running == nil {
+		s.running = make(map[string]int)
+	}
+	if pgid == 0 {
+		delete(s.running, name)
+	} else {
+		s.running[name] = pgid
+	}
 }
 
 func (s *Supervisor) exited(p Program, st ExitStatus) ExitStatus {

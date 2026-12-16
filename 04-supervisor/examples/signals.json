@@ -1,0 +1,14 @@
+{
+  "programs": [
+    {
+      "name": "reloader",
+      "command": ["sh", "-c", "trap 'echo reloading config' HUP; trap 'echo cleaning up; exit 0' TERM; echo ready; while :; do sleep 0.1; done"],
+      "restart": "on-failure"
+    },
+    {
+      "name": "stubborn",
+      "command": ["sh", "-c", "trap '' TERM; echo ignoring SIGTERM; while :; do sleep 0.1; done"],
+      "stop_timeout": "1s"
+    }
+  ]
+}

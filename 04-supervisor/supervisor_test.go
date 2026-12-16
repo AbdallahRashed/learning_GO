@@ -203,8 +203,8 @@ func TestCancelStopsEverything(t *testing.T) {
 		t.Fatalf("Run took %v after cancel", d)
 	}
 	for _, st := range rec.exits() {
-		if st.Signal != syscall.SIGKILL {
-			t.Errorf("child ended with %v, want SIGKILL from CommandContext", st)
+		if st.Signal != syscall.SIGTERM { // 4a: SIGKILL from CommandContext; 4b: a graceful SIGTERM
+			t.Errorf("child ended with %v, want SIGTERM", st)
 		}
 	}
 	for _, k := range rec.kinds() {

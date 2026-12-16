@@ -2,8 +2,12 @@ package supervisor
 
 import (
 	"bufio"
+	"context"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/exec"
+	"os/signal"
 	"strconv"
 	"syscall"
 	"testing"
@@ -66,6 +70,34 @@ func TestHelperProcess(t *testing.T) {
 		case "exit":
 			code, _ := strconv.Atoi(arg())
 			os.Exit(code)
+		case "pid":
+			fmt.Printf("pid %d\n", os.Getpid())
+		case "on-term-exit": // exit cleanly on SIGTERM, saying so
+			ch := make(chan os.Signal, 1)
+			signal.Notify(ch, syscall.SIGTERM)
+			go func() { <-ch; fmt.Println("got SIGTERM, cleaning up"); os.Exit(0) }()
+		case "ignore-term":
+			signal.Ignore(syscall.SIGTERM)
+		case "on-hup-print":
+			ch := make(chan os.Signal, 1)
+			signal.Notify(ch, syscall.SIGHUP)
+			go func() {
+				for range ch {
+					fmt.Println("got SIGHUP")
+				}
+			}()
+		case "spawn-sleeper": // a grandchild in our process group, sharing our stdout
+			gc := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$", "--", "sleep", "1h")
+			gc.Stdout, gc.Stderr = os.Stdout, os.Stderr
+			if err := gc.Start(); err != nil {
+				panic(err)
+			}
+			fmt.Printf("grandchild %d\n", gc.Process.Pid)
+		case "supervise": // become a supervisor of one inner helper program
+			inner := helper(args...)
+			args = nil
+			s := &Supervisor{Programs: []Program{{Name: "inner", Command: inner}}, Output: os.Stdout, Logger: slog.New(slog.DiscardHandler)}
+			s.Run(context.Background())
 		case "kill-self":
 			syscall.Kill(os.Getpid(), syscall.SIGKILL)
 			time.Sleep(time.Second)

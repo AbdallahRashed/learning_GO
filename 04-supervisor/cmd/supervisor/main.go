@@ -1,7 +1,11 @@
 // Command supervisor runs the programs in a JSON config file, restarting
-// them according to their policy, until Ctrl-C.
+// them according to their policy.
 //
 //	supervisor -config 04-supervisor/examples/demo.json
+//
+// Signals: SIGINT/SIGTERM stop everything gracefully (SIGTERM to each
+// program's process group, SIGKILL after its stop_timeout).
+// SIGHUP, SIGUSR1 and SIGUSR2 are forwarded to every program.
 package main
 
 import (
@@ -39,6 +43,18 @@ func main() {
 	defer stop()
 
 	s := &supervisor.Supervisor{Programs: cfg.Programs, Output: os.Stdout, Logger: logger}
+
+	// signal.Notify delivers signals on a channel: a normal Go value, read
+	// in a normal goroutine. No async-signal-safety rules as in C.
+	forward := make(chan os.Signal, 1)
+	signal.Notify(forward, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2)
+	go func() {
+		for sig := range forward {
+			logger.Info("forwarding signal", "signal", sig)
+			s.Signal(sig.(syscall.Signal))
+		}
+	}()
+
 	if err := s.Run(ctx); err != nil {
 		logger.Error("supervisor failed", "err", err)
 		os.Exit(1)
