@@ -9,6 +9,7 @@ the architecture, each step, the Go concepts, the design decisions, and a
 | # | Project | Area | Main Go concepts |
 |---|---------|------|------------------|
 | 0 | (this setup) | tooling | modules, `go` command, gofmt, vet, staticcheck, race detector |
+| 1 | [`01-dupfind`](01-dupfind) | concurrency | `io/fs`, errors as values, goroutines, channels, pipelines, worker pools, `context` |
 
 Start with [docs/GO_VS_CPP_VS_RUST.md](docs/GO_VS_CPP_VS_RUST.md): the
 language-level comparison that every project builds on.
@@ -29,6 +30,7 @@ go test ./...       # just the tests
 ```
 go.mod                 one module for the whole repo
 Makefile               check / test / race / bench / cover
+01-dupfind/            project 1: concurrent duplicate-file finder
 docs/                  cross-project docs
 ```
 
